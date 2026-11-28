@@ -8,6 +8,11 @@ Unlike cumulative session token counters (which can climb into millions over lon
 
 ## Screenshots
 
+### Live in Orca — real sidebar panel tracking active CLI sessions
+<p align="center">
+  <img src="assets/screenshot-live.png" alt="Auto Compact live sidebar panel in Orca" width="520" />
+</p>
+
 ### Dark theme — live context tracking & automatic `/compact`
 ![Auto Compact dark theme workspace](assets/screenshot-dark.png)
 

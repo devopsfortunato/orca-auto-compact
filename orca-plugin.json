@@ -18,6 +18,12 @@
   },
   "screenshots": [
     {
+      "path": "assets/screenshot-live.png",
+      "alt": "Auto Compact live sidebar panel inside Orca showing rule controls and running CLI session context sizes",
+      "caption": "Live Auto Compact panel in Orca showing active 200k rule controls and exact per-session live context counts.",
+      "theme": "dark"
+    },
+    {
       "path": "assets/screenshot-dark.png",
       "alt": "Auto Compact sidebar panel in Orca dark theme tracking live context tokens across CLI harnesses",
       "caption": "Dark theme: live last-turn context tracking and automatic /compact at 200k tokens.",
