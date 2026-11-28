@@ -1,8 +1,21 @@
 # Auto Compact for Orca
 
+![Auto Compact cover banner](assets/cover.png)
+
 Automatically compacts idle CLI agent terminal sessions in [Orca](https://orca.stably.ai) when **live last-turn context usage** crosses a configurable threshold (default **200,000 tokens**), and sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude Code launches.
 
 Unlike cumulative session token counters (which can climb into millions over long chats even when the active window is small), Auto Compact reads the latest assistant turn directly from each harness's local or Windows WSL transcript so compactions fire only when the actual context window reaches your limit.
+
+## Screenshots
+
+### Dark theme — live context tracking & automatic `/compact`
+![Auto Compact dark theme workspace](assets/screenshot-dark.png)
+
+### Light theme — multi-harness `/compress` routing & manual controls
+![Auto Compact light theme workspace](assets/screenshot-light.png)
+
+### Sidebar states, quick presets & configuration
+![Auto Compact sidebar states and settings](assets/screenshot-panel-states.png)
 
 ## Supported CLI Harnesses
 

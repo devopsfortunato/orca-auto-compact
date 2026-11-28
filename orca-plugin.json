@@ -19,8 +19,20 @@
   "screenshots": [
     {
       "path": "assets/screenshot-dark.png",
-      "alt": "Auto Compact sidebar panel in Orca tracking live context tokens across CLI harnesses",
-      "caption": "Track live last-turn context usage across CLI harnesses and auto-compact idle sessions past your threshold.",
+      "alt": "Auto Compact sidebar panel in Orca dark theme tracking live context tokens across CLI harnesses",
+      "caption": "Dark theme: live last-turn context tracking and automatic /compact at 200k tokens.",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-light.png",
+      "alt": "Auto Compact sidebar panel in Orca light theme with Hermes /compress and Grok context window fill",
+      "caption": "Light theme: automatic /compress routing for Hermes, Gemini, and Qwen Code plus one-click manual compaction.",
+      "theme": "light"
+    },
+    {
+      "path": "assets/screenshot-panel-states.png",
+      "alt": "Auto Compact sidebar states showing multi-harness tracking, paused mode, and configuration settings",
+      "caption": "Sidebar states: multi-harness context badges, quick threshold presets, status bar indicator, and settings.",
       "theme": "dark"
     }
   ],
