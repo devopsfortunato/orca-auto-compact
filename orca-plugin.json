@@ -1,0 +1,161 @@
+{
+  "manifestVersion": 2,
+  "id": "auto-compact",
+  "name": "Auto Compact",
+  "version": "0.1.0",
+  "description": "Automatically compacts idle CLI agent terminal sessions when live context usage crosses a configurable threshold (default 200k) across all Orca harnesses.",
+  "author": {
+    "name": "Alfonso Fortunato",
+    "url": "https://github.com/devopsfortunato"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/devopsfortunato/orca-auto-compact",
+  "homepage": "https://github.com/devopsfortunato/orca-auto-compact",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Auto Compact plugin for Orca showing live context window monitoring and automatic compaction across CLI coding harnesses"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-dark.png",
+      "alt": "Auto Compact sidebar panel in Orca tracking live context tokens across CLI harnesses",
+      "caption": "Track live last-turn context usage across CLI harnesses and auto-compact idle sessions past your threshold.",
+      "theme": "dark"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "auto-compact",
+        "title": "Auto Compact",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "pass"
+      }
+    ],
+    "commands": [
+      {
+        "id": "auto-compact.toggle",
+        "title": "Auto Compact: Toggle On/Off"
+      },
+      {
+        "id": "auto-compact.checkNow",
+        "title": "Auto Compact: Check Sessions Now"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "auto-compact-status",
+        "text": "Auto-Compact 200k",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Auto Compact threshold — click to toggle on or off",
+        "command": "auto-compact.toggle"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Enable Auto Compact",
+        "description": "Automatically send the compact command when an idle CLI terminal session reaches the token threshold.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "thresholdTokens",
+        "title": "Token Threshold",
+        "description": "Trigger compaction once a session's live context reaches this many tokens (default 200000).",
+        "type": "integer",
+        "default": 200000,
+        "minimum": 20000,
+        "maximum": 2000000
+      },
+      {
+        "key": "deltaTokens",
+        "title": "Re-compact Token Delta",
+        "description": "Minimum additional context tokens above the previous compaction count before compacting the same session again.",
+        "type": "integer",
+        "default": 50000,
+        "minimum": 0,
+        "maximum": 1000000
+      },
+      {
+        "key": "cooldownSeconds",
+        "title": "Cooldown (Seconds)",
+        "description": "Minimum seconds to wait between automatic compactions of the same session.",
+        "type": "integer",
+        "default": 120,
+        "minimum": 10,
+        "maximum": 3600
+      },
+      {
+        "key": "compactCommand",
+        "title": "Compact Command",
+        "description": "Slash command sent to idle agent terminals. 'auto' sends /compress for Hermes, Gemini, and Qwen Code, and /compact for all other CLI harnesses.",
+        "type": "string",
+        "default": "auto",
+        "maxLength": 128
+      },
+      {
+        "key": "agents",
+        "title": "Watched Agents",
+        "description": "Comma-separated agent IDs to auto-compact (leave empty to watch all CLI harnesses; Orca Chat tabs are excluded).",
+        "type": "string",
+        "default": "",
+        "maxLength": 256
+      },
+      {
+        "key": "injectClaudeEnv",
+        "title": "Set Claude Auto-Compact Env on Launch",
+        "description": "Set CLAUDE_CODE_AUTO_COMPACT_WINDOW to the token threshold when launching Claude Code in an Orca terminal.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnCompact",
+        "title": "Notify on Auto Compact",
+        "description": "Show a desktop notification whenever Auto Compact triggers a compaction.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
