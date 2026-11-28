@@ -1,4 +1,8 @@
-# Auto Compact for Orca
+<p align="center">
+  <img src="assets/icon.png" alt="Auto Compact logo" width="96" />
+</p>
+
+<h1 align="center">Auto Compact for Orca</h1>
 
 Automatically compacts idle CLI agent terminal sessions in [Orca](https://orca.stably.ai) when **live last-turn context usage** crosses a configurable threshold (default **200,000 tokens**), and sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude Code launches.
 
