@@ -1,0 +1,90 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[pre-commit] ERROR: Node.js is required to run plugin validation and tests." >&2
+  exit 1
+fi
+
+echo "[pre-commit] Validating orca-plugin.json and repo hygiene..."
+node scripts/validate-plugin.mjs --strict-clean
+
+echo "[pre-commit] Running portable unit & integration tests..."
+node scripts/ci-test.mjs
+
+echo "[pre-commit] Scanning staged changes for secrets and personal paths..."
+if command -v gitleaks >/dev/null 2>&1; then
+  if gitleaks git --help >/dev/null 2>&1; then
+    gitleaks git --pre-commit --staged --redact --config .gitleaks.toml
+  else
+    gitleaks protect --staged --redact --config .gitleaks.toml
+  fi
+else
+  echo "[pre-commit] Note: gitleaks not in PATH; running built-in Node staged secret scanner."
+  node -e "
+const { execFileSync } = require('node:child_process');
+const diff = execFileSync('git', ['diff', '--cached', '--unified=0', '--no-color'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+const safeUsers = new Set(['user','username','your-user','your_user','yourname','dev','developer','alice','bob','example','test','runner','default','public','shared','ubuntu','vscode','node']);
+const rules = [
+  { name: 'AI provider API key', re: /\b(?:sk-ant-(?:api\d{2}|admin\d{2}|oat\d{2})-[A-Za-z0-9_-]{20,}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-or-v1-[a-fA-F0-9]{32,}|xai-[A-Za-z0-9]{32,}|AIza[0-9A-Za-z_-]{35})\b/ },
+  { name: 'GitHub token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b/ },
+  { name: 'AWS access key', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { name: 'Private key block', re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
+  { name: 'Hardcoded AI/Orca token assignment', re: /\b(?:ANTHROPIC|OPENAI|OPENROUTER|XAI|GEMINI|GITHUB|ORCA)_(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET|TOKEN)\s*[:=]\s*['\"]?[A-Za-z0-9][A-Za-z0-9_.-]{19,}['\"]?/i }
+];
+const pathRes = [
+  /(?:^|[\s\"'\`(=:])[A-Za-z]:[\/\\\\]{1,2}Users[\/\\\\]{1,2}([A-Za-z0-9._-]{2,})(?:[\/\\\\]|$|[\s\"'\`),;])/g,
+  /(?:^|[\s\"'\`(=])\/Users\/([A-Za-z0-9._-]{2,})(?:\/|$|[\s\"'\`),;])/g,
+  /(?:^|[\s\"'\`(=:])\/home\/([A-Za-z0-9._-]{2,})(?:\/|$|[\s\"'\`),;])/g
+];
+let currentFile = '';
+const hits = [];
+for (const line of diff.split(/\r?\n/)) {
+  if (line.startsWith('+++ b/')) { currentFile = line.slice(6); continue; }
+  if (!line.startsWith('+') || line.startsWith('+++')) continue;
+  if (currentFile === '.gitleaks.toml') continue;
+  const added = line.slice(1);
+  for (const r of rules) {
+    if (r.re.test(added)) hits.push(currentFile + ': ' + r.name);
+  }
+  for (const pre of pathRes) {
+    pre.lastIndex = 0;
+    let m;
+    while ((m = pre.exec(added)) !== null) {
+      if (!safeUsers.has(m[1].toLowerCase())) {
+        hits.push(currentFile + ': personal home path (' + m[1] + ')');
+      }
+    }
+  }
+}
+if (hits.length > 0) {
+  console.error('[pre-commit] BLOCKED — potential secret or personal path in staged diff:');
+  for (const h of [...new Set(hits)]) console.error('  - ' + h);
+  process.exit(1);
+}
+"
+fi
+
+ORCA_BIN=""
+if command -v orca >/dev/null 2>&1; then
+  ORCA_BIN="orca"
+elif [ -n "${LOCALAPPDATA:-}" ] && [ -x "${LOCALAPPDATA}/Programs/orca/resources/bin/orca.exe" ]; then
+  ORCA_BIN="${LOCALAPPDATA}/Programs/orca/resources/bin/orca.exe"
+elif [ -n "${LOCALAPPDATA:-}" ] && [ -f "${LOCALAPPDATA}/Programs/orca/resources/bin/orca.exe" ]; then
+  ORCA_BIN="${LOCALAPPDATA}/Programs/orca/resources/bin/orca.exe"
+elif [ -x "/Applications/Orca.app/Contents/MacOS/orca" ]; then
+  ORCA_BIN="/Applications/Orca.app/Contents/MacOS/orca"
+fi
+
+if [ -n "$ORCA_BIN" ]; then
+  echo "[pre-commit] Running Orca CLI validate & test..."
+  "$ORCA_BIN" plugin validate . --json >/dev/null
+  "$ORCA_BIN" plugin test .
+else
+  echo "[pre-commit] Orca CLI not found locally; skipping orca plugin validate/test."
+fi
+
+echo "[pre-commit] All checks passed."

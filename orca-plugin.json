@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "auto-compact",
   "name": "Auto Compact",
-  "version": "0.1.0",
-  "description": "Automatically compacts idle CLI agent terminal sessions when live context usage crosses a configurable threshold (default 200k) across all Orca harnesses.",
+  "version": "0.2.1",
+  "description": "Automatically compacts idle CLI agent terminal sessions when live context usage crosses a configurable threshold (default 200k, or 150k once prompt cache TTL expires), protects model pricing cliffs, queues unfocused workspaces until focused, and configures native Claude and Codex auto-compaction on launch.",
   "author": {
     "name": "Alfonso Fortunato",
     "url": "https://github.com/devopsfortunato"
@@ -43,6 +43,9 @@
     "events": [
       {
         "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
       }
     ],
     "hooks": [
@@ -91,7 +94,7 @@
       {
         "key": "deltaTokens",
         "title": "Re-compact Token Delta",
-        "description": "Minimum additional context tokens above the previous compaction count before compacting the same session again.",
+        "description": "Minimum additional context tokens above the previous compaction count before compacting again if context never dropped below threshold.",
         "type": "integer",
         "default": 50000,
         "minimum": 0,
@@ -125,9 +128,48 @@
       {
         "key": "injectClaudeEnv",
         "title": "Set Claude Auto-Compact Env on Launch",
-        "description": "Set CLAUDE_CODE_AUTO_COMPACT_WINDOW to the token threshold when launching Claude Code in an Orca terminal.",
+        "description": "Set CLAUDE_CODE_AUTO_COMPACT_WINDOW to the effective token threshold when launching Claude Code in an Orca terminal.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "injectCodexFlag",
+        "title": "Set Codex Auto-Compact Flag on Launch",
+        "description": "Append -c model_auto_compact_token_limit=<threshold> when launching Codex in an Orca terminal (skipped if already configured).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "respectModelCliffs",
+        "title": "Respect Model Pricing Cliffs",
+        "description": "Cap effective thresholds safely below known long-context pricing cliffs (250k for GPT-6, 180k for Grok 4.7, 85k for Claude Haiku 5.5).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "ttlAwareCompaction",
+        "title": "TTL-Aware Compaction",
+        "description": "Opportunistically compact idle sessions at a lower threshold once their prompt cache TTL has expired (zero warm-cache bust penalty).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "ttlThresholdTokens",
+        "title": "Stale-Cache Token Threshold",
+        "description": "Lower context threshold applied once an idle session's prompt cache has expired.",
+        "type": "integer",
+        "default": 150000,
+        "minimum": 50000,
+        "maximum": 1000000
+      },
+      {
+        "key": "ttlMinutesOverride",
+        "title": "Cache TTL Override (Minutes)",
+        "description": "Cache TTL in minutes (0 = auto-detect: 60m for Claude 1h cache, 5m for standard prompt caches).",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 180
       },
       {
         "key": "notifyOnCompact",
@@ -144,6 +186,9 @@
     },
     {
       "kind": "history:read"
+    },
+    {
+      "kind": "workspace:read"
     },
     {
       "kind": "terminal:send"

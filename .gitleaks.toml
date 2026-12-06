@@ -1,0 +1,68 @@
+title = "Auto Compact for Orca — Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "personal-windows-home-path"
+description = "Accidental personal Windows home directory path committed to the repository"
+regex = '''(?i)(?:^|[\s"'`(=:])([A-Z]:[/\\]{1,2}Users[/\\]{1,2}[A-Za-z0-9._-]{2,})(?:[/\\]|$|[\s"'`),;])'''
+secretGroup = 1
+keywords = ["users"]
+[[rules.allowlists]]
+description = "Allow generic placeholder Windows user paths in docs and test fixtures"
+regexes = [
+  '''(?i)^[A-Z]:[/\\]{1,2}Users[/\\]{1,2}(?:user|username|your[-_]?user|yourname|dev|developer|alice|bob|example|test|runner|default|public|shared)$''',
+]
+
+[[rules]]
+id = "personal-macos-home-path"
+description = "Accidental personal macOS home directory path committed to the repository"
+regex = '''(?:^|[\s"'`(=])(/Users/[A-Za-z0-9._-]{2,})(?:/|$|[\s"'`),;])'''
+secretGroup = 1
+keywords = ["/Users/"]
+[[rules.allowlists]]
+description = "Allow generic placeholder macOS user paths in docs and test fixtures"
+regexes = [
+  '''(?i)^/Users/(?:user|username|your[-_]?user|yourname|dev|developer|alice|bob|example|test|runner|shared)$''',
+]
+
+[[rules]]
+id = "personal-linux-home-path"
+description = "Accidental personal Linux home directory path committed to the repository"
+regex = '''(?:^|[\s"'`(=:])/home/([A-Za-z0-9._-]{2,})(?:/|$|[\s"'`),;])'''
+secretGroup = 1
+keywords = ["/home/"]
+[[rules.allowlists]]
+description = "Allow generic placeholder Linux home paths in docs, CI, and test fixtures"
+regexes = [
+  '''(?i)^(?:user|username|your[-_]?user|yourname|dev|developer|alice|bob|example|test|runner|ubuntu|vscode|node)$''',
+]
+
+[[rules]]
+id = "ai-provider-api-key"
+description = "Hardcoded AI provider API key (Anthropic, OpenAI, OpenRouter, xAI, Google)"
+regex = '''\b(sk-ant-(?:api\d{2}|admin\d{2}|oat\d{2})-[A-Za-z0-9_-]{20,}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|sk-or-v1-[a-fA-F0-9]{32,}|xai-[A-Za-z0-9]{32,}|AIza[0-9A-Za-z_-]{35})\b'''
+secretGroup = 1
+keywords = ["sk-ant-", "sk-proj-", "sk-svcacct-", "sk-or-v1-", "xai-", "AIza"]
+
+[[rules]]
+id = "dotenv-ai-credential"
+description = "Hardcoded AI, GitHub, or Orca API key / token assignment"
+regex = '''(?i)\b(?:ANTHROPIC|OPENAI|OPENROUTER|XAI|GEMINI|GOOGLE_AI|GITHUB|GH|ORCA)_(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET|TOKEN)\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]{19,})["']?'''
+secretGroup = 1
+keywords = ["_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_SECRET", "_TOKEN"]
+[[rules.allowlists]]
+description = "Allow obvious documentation placeholders"
+regexes = [
+  '''(?i)^(?:your[_-]|example|placeholder|dummy|fake|redacted|changeme|xxxx)''',
+]
+
+[allowlist]
+description = "Ignore Gitleaks config itself, generated Orca typings, build outputs, and binary image assets"
+paths = [
+  '''^\.gitleaks\.toml$''',
+  '''^\.orca/''',
+  '''^dist/''',
+  '''^assets/.*\.(?:png|jpg|jpeg|webp|ico)$''',
+]

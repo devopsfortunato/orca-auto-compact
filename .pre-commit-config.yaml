@@ -1,0 +1,56 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-json
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+      - id: check-added-large-files
+        args: [--maxkb=500]
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.24.2
+    hooks:
+      - id: gitleaks
+        args: [--config, .gitleaks.toml]
+
+  - repo: local
+    hooks:
+      - id: validate-plugin
+        name: Validate Orca plugin manifest & hygiene
+        entry: node scripts/validate-plugin.mjs --strict-clean
+        language: system
+        pass_filenames: false
+
+      - id: ci-test
+        name: Run portable Node unit & worker tests
+        entry: node scripts/ci-test.mjs
+        language: system
+        pass_filenames: false
+
+      - id: orca-plugin-test
+        name: Run Orca CLI plugin tests (when orca is installed)
+        entry: >-
+          node -e "
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { spawnSync } = require('node:child_process');
+          const bins = ['orca'];
+          if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+            bins.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'));
+          } else if (process.platform === 'darwin') {
+            bins.push('/Applications/Orca.app/Contents/MacOS/orca');
+          }
+          const bin = bins.find((b) => (b === 'orca' ? spawnSync(b, ['--version'], { stdio: 'ignore' }).status === 0 : fs.existsSync(b)));
+          if (!bin) {
+            console.log('[skip] orca CLI not installed; skipping orca plugin test');
+            process.exit(0);
+          }
+          const res = spawnSync(bin, ['plugin', 'test', '.'], { stdio: 'inherit' });
+          process.exit(res.status ?? 1);
+          "
+        language: system
+        pass_filenames: false

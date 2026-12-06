@@ -1,2 +1,10 @@
 node_modules/
 .orca/
+dist/
+*.log
+*.tmp
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

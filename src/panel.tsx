@@ -20,9 +20,9 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Snapshot, TrackedSession } from './protocol'
+import type { CompactionRecord, Snapshot, TrackedSession } from './protocol'
 
-const PRESETS = [100000, 200000, 300000] as const
+const PRESETS = [150000, 200000, 220000, 250000] as const
 
 const snapshotAtom = atom<Snapshot | null>(null)
 const busyAtom = atom(false)
@@ -42,6 +42,31 @@ function formatContext(s: TrackedSession): string {
   const prefix = s.estimated ? '~' : ''
   const main = `${prefix}${formatTokens(s.contextTokens)}`
   return s.contextWindow ? `${main} / ${formatTokens(s.contextWindow)}` : main
+}
+
+function formatSessionDescription(s: TrackedSession): string {
+  const parts: string[] = [s.model ? `${s.agent} (${s.model})` : s.agent]
+  parts.push(s.state)
+  if (s.inFocusedWorkspace === false) parts.push('background')
+  if (s.cliffCapReason) parts.push(`cap ${formatTokens(s.effectiveThreshold)}`)
+  else if (s.floorGuarded) parts.push(`floor ${formatTokens(s.effectiveThreshold)}`)
+  else if (s.ttlLowered && s.contextTokens !== null) parts.push(`ttl ${formatTokens(s.effectiveThreshold)}`)
+  if (s.cacheTtlSeconds != null && s.cacheTtlSeconds !== 300) {
+    parts.push(`${Math.round(s.cacheTtlSeconds / 60)}m cache`)
+  }
+  return parts.join(' · ')
+}
+
+function formatRecordDescription(rec: CompactionRecord): string {
+  const tokStr =
+    rec.tokensAfter != null && rec.tokens > rec.tokensAfter
+      ? `${formatTokens(rec.tokens)} → ${formatTokens(rec.tokensAfter)} (−${formatTokens(rec.tokens - rec.tokensAfter)})`
+      : formatTokens(rec.tokens)
+  const tags: string[] = []
+  if (rec.trigger === 'manual') tags.push('manual')
+  if (rec.staleCache) tags.push('stale cache')
+  const suffix = tags.length > 0 ? ` (${tags.join(', ')})` : ''
+  return `${rec.agent} · ${tokStr} · ${rec.command || '/compact'}${suffix}`
 }
 
 async function refresh(): Promise<void> {
@@ -65,6 +90,38 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
   }
 }
 
+async function toggleModelCliffs(respectModelCliffs: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setRespectModelCliffs', { respectModelCliffs })
+    set(snapshotAtom, snap)
+    set(
+      statusNoteAtom,
+      respectModelCliffs
+        ? 'Model pricing-cliff caps enabled (GPT-6 250k · Grok 4.7 180k · Haiku 5.5 85k).'
+        : 'Model pricing-cliff caps disabled.'
+    )
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function toggleTtlAware(ttlAwareCompaction: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setTtlAware', { ttlAwareCompaction })
+    set(snapshotAtom, snap)
+    set(
+      statusNoteAtom,
+      ttlAwareCompaction
+        ? `TTL-aware compaction enabled (${formatTokens(snap.settings.ttlThresholdTokens)} once cache expires).`
+        : 'TTL-aware compaction disabled.'
+    )
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
 async function setThreshold(thresholdTokens: number): Promise<void> {
   set(busyAtom, true)
   try {
@@ -81,12 +138,15 @@ async function checkNow(): Promise<void> {
   try {
     const res = await plugin.request('autoCompact.checkNow')
     set(snapshotAtom, res.snapshot)
-    set(
-      statusNoteAtom,
-      res.compacted > 0
-        ? `Compacted ${res.compacted} idle session(s).`
-        : 'No idle sessions over threshold.'
-    )
+    if (res.compacted > 0 && res.pending > 0) {
+      set(statusNoteAtom, `Compacted ${res.compacted} idle session(s); ${res.pending} queued for workspace focus.`)
+    } else if (res.compacted > 0) {
+      set(statusNoteAtom, `Compacted ${res.compacted} idle session(s).`)
+    } else if (res.pending > 0) {
+      set(statusNoteAtom, `${res.pending} idle session(s) queued — focus their workspace to compact.`)
+    } else {
+      set(statusNoteAtom, 'No idle sessions over threshold.')
+    }
   } finally {
     set(busyAtom, false)
   }
@@ -105,7 +165,7 @@ async function compactOne(session: TrackedSession): Promise<void> {
       statusNoteAtom,
       res.sent
         ? `Sent ${session.compactCommand} to ${session.title}.`
-        : 'Terminal did not accept command (must be in the active workspace).'
+        : res.reason ?? 'Terminal did not accept command (must be in the active workspace).'
     )
   } finally {
     set(busyAtom, false)
@@ -162,7 +222,7 @@ export default function Panel() {
     )
   }
 
-  const { settings, sessions, history, totalCompactions } = snap
+  const { settings, sessions, history, totalCompactions, pendingCount, totalTokensTrimmed, lastError } = snap
 
   return (
     <Stack gap="md">
@@ -173,13 +233,28 @@ export default function Panel() {
         </Badge>
       </Row>
 
-      <Card title="Rule" description="Compacts idle CLI terminal sessions once their latest turn crosses the context limit.">
+      <Card
+        title="Rule"
+        description="Compacts idle CLI terminal sessions once their latest turn crosses the effective context limit."
+      >
         <Stack gap="sm">
           <Switch
             label="Auto-compact idle sessions"
             checked={settings.enabled}
             disabled={busy}
             onChange={(checked) => void toggleEnabled(checked)}
+          />
+          <Switch
+            label="Respect model pricing cliffs"
+            checked={settings.respectModelCliffs}
+            disabled={busy}
+            onChange={(checked) => void toggleModelCliffs(checked)}
+          />
+          <Switch
+            label="TTL-aware"
+            checked={settings.ttlAwareCompaction}
+            disabled={busy}
+            onChange={(checked) => void toggleTtlAware(checked)}
           />
           <Row gap="xs" wrap>
             {PRESETS.map((tokens) => (
@@ -204,12 +279,41 @@ export default function Panel() {
               Check now
             </Button>
           </Row>
+          <Row gap="xs" wrap>
+            <Badge tone="neutral">{`${totalCompactions} compacted`}</Badge>
+            {pendingCount > 0 ? <Badge tone="warning">{`${pendingCount} pending focus`}</Badge> : null}
+            {totalTokensTrimmed > 0 ? (
+              <Badge tone="success">{`${formatTokens(totalTokensTrimmed)} trimmed`}</Badge>
+            ) : null}
+            {settings.respectModelCliffs ? <Badge tone="accent">Cliff caps on</Badge> : null}
+            {settings.ttlAwareCompaction ? (
+              <Badge tone="accent">{`TTL ${formatTokens(settings.ttlThresholdTokens)}`}</Badge>
+            ) : null}
+          </Row>
           <Text muted size="xs">
             Watched: {settings.agents || 'all CLI harnesses'} · Command: {settings.compactCommand} · Cooldown{' '}
-            {settings.cooldownSeconds}s · Delta {formatTokens(settings.deltaTokens)} · Total run: {totalCompactions}
+            {settings.cooldownSeconds}s · Delta {formatTokens(settings.deltaTokens)} · TTL:{' '}
+            {settings.ttlAwareCompaction
+              ? `${formatTokens(settings.ttlThresholdTokens)} (${
+                  settings.ttlMinutesOverride > 0 ? `${settings.ttlMinutesOverride}m` : 'auto'
+                })`
+              : 'off'}{' '}
+            · Launch:{' '}
+            {[
+              settings.injectClaudeEnv ? 'Claude env' : null,
+              settings.injectCodexFlag ? 'Codex flag' : null
+            ]
+              .filter(Boolean)
+              .join(' + ') || 'off'}
           </Text>
         </Stack>
       </Card>
+
+      {lastError ? (
+        <Callout tone="warning" title="Compaction status" icon="warning">
+          <Text size="xs">{lastError}</Text>
+        </Callout>
+      ) : null}
 
       {note ? (
         <Callout tone="accent" icon="info">
@@ -234,16 +338,30 @@ export default function Panel() {
                 <ListItem
                   key={s.sessionId}
                   title={s.title}
-                  description={`${s.agent} · ${tokLabel} context · ${s.state}`}
+                  description={formatSessionDescription(s)}
                   icon="terminal"
                 >
                   <Row gap="xs" align="center">
+                    {s.pending ? <Badge tone="warning">Pending</Badge> : null}
+                    {s.cacheStale ? <Badge tone="neutral">Stale cache</Badge> : null}
+                    {s.cliffCapReason ? (
+                      <Badge tone="accent">{`Cap ${formatTokens(s.effectiveThreshold)}`}</Badge>
+                    ) : s.floorGuarded ? (
+                      <Badge tone="neutral">{`Floor ${formatTokens(s.effectiveThreshold)}`}</Badge>
+                    ) : s.ttlLowered && s.overThreshold ? (
+                      <Badge tone="accent">{`TTL ${formatTokens(s.effectiveThreshold)}`}</Badge>
+                    ) : null}
                     <Badge tone={s.overThreshold ? 'warning' : 'neutral'}>{tokLabel}</Badge>
                     {s.terminalId ? (
                       <Button
                         size="xs"
                         variant="outline"
                         disabled={!canCompact}
+                        tooltip={
+                          s.inFocusedWorkspace === false
+                            ? 'Focus this session workspace to send the compact command'
+                            : `Send ${s.compactCommand} to this terminal`
+                        }
                         onPress={() => void compactOne(s)}
                       >
                         Compact
@@ -271,7 +389,7 @@ export default function Panel() {
                 <ListItem
                   key={`${rec.sessionId}-${rec.at}`}
                   title={rec.title}
-                  description={`${rec.agent} · ${formatTokens(rec.tokens)} · ${rec.command || '/compact'} (${rec.trigger})`}
+                  description={formatRecordDescription(rec)}
                   icon="check"
                 >
                   <Text muted size="xs">
@@ -290,8 +408,8 @@ export default function Panel() {
       </Card>
 
       <Text muted size="xs">
-        Auto command sends /compact (or /compress for Hermes, Gemini, and Qwen Code) to idle active-workspace terminals,
-        and sets CLAUDE_CODE_AUTO_COMPACT_WINDOW on Claude launches.
+        Sends /compact (or /compress for Hermes, Gemini, Qwen) to idle terminals, lowers threshold on expired prompt
+        caches, queues unfocused workspaces until focused, and sets Claude env + Codex -c token limit on launch.
       </Text>
     </Stack>
   )

@@ -4,7 +4,17 @@ import { defineCheck } from 'orca/testing'
 const BASE_RESULTS = {
   'statusBar.update': { ok: true },
   'terminal.sendText': { accepted: true },
-  'notifications.show': { delivered: true }
+  'notifications.show': { delivered: true },
+  'workspace.readContext': {
+    workspaceId: 'ws-1',
+    branch: 'main',
+    displayName: 'main',
+    terminals: [
+      { id: 'term-1', title: 'Claude Code' },
+      { id: 'term-2', title: 'Codex' },
+      { id: 'term-3', title: 'Hermes' }
+    ]
+  }
 }
 
 export default defineCheck({
@@ -16,36 +26,69 @@ export default defineCheck({
     }
   },
   active: {
-    settings: { enabled: true, thresholdTokens: 200000, compactCommand: 'auto', agents: '' },
+    settings: {
+      enabled: true,
+      thresholdTokens: 200000,
+      compactCommand: 'auto',
+      agents: '',
+      injectClaudeEnv: true,
+      injectCodexFlag: true,
+      respectModelCliffs: true,
+      ttlAwareCompaction: true,
+      ttlThresholdTokens: 150000,
+      ttlMinutesOverride: 0
+    },
     storage: {
       autoCompactState: {
         bySession: {
-          'sess-1': { lastCompactedAt: 1764350000000, lastCompactedTokens: 210000, count: 1 },
-          'sess-3': { lastCompactedAt: 1764348000000, lastCompactedTokens: 205000, count: 1 }
+          'sess-1': {
+            lastCompactedAt: 1796504000000,
+            lastCompactedTokens: 210000,
+            count: 1,
+            postCompactionMinTokens: 92000,
+            hasDippedBelowThreshold: true,
+            observedFloorTokens: 92000
+          },
+          'sess-3': {
+            lastCompactedAt: 1796502000000,
+            lastCompactedTokens: 205000,
+            count: 1,
+            postCompactionMinTokens: 84000,
+            hasDippedBelowThreshold: true,
+            observedFloorTokens: 84000
+          }
         },
         history: [
           {
-            at: 1764350000000,
+            at: 1796504000000,
             sessionId: 'sess-1',
             terminalId: 'term-1',
             agent: 'claude',
             title: 'Refactor streaming parser',
+            model: 'claude-opus-5-5',
             tokens: 210000,
+            tokensAfter: 92000,
             command: '/compact',
             trigger: 'auto'
           },
           {
-            at: 1764348000000,
+            at: 1796502000000,
             sessionId: 'sess-3',
             terminalId: 'term-3',
             agent: 'hermes',
             title: 'Draft API migration plan',
-            tokens: 205000,
+            model: 'claude-sonnet-5-5',
+            tokens: 168000,
+            tokensAfter: 84000,
             command: '/compress',
-            trigger: 'auto'
+            trigger: 'auto',
+            staleCache: true
           }
         ],
-        totalCompactions: 2
+        totalCompactions: 2,
+        totalTokensTrimmed: 239000,
+        pending: {},
+        lastError: null
       }
     },
     results: {

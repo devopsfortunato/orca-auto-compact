@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: "8.24.2"
+  GITLEAKS_LINUX_X64_SHA256: "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+
+jobs:
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Gitleaks binary (checksum verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${ARCHIVE}"
+          TMP_DIR="$(mktemp -d)"
+          curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${URL}"
+          echo "${GITLEAKS_LINUX_X64_SHA256}  ${TMP_DIR}/${ARCHIVE}" | sha256sum -c -
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}" gitleaks
+          chmod +x "${TMP_DIR}/gitleaks"
+          echo "${TMP_DIR}" >> "$GITHUB_PATH"
+
+      - name: Scan git history & working tree with .gitleaks.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          gitleaks version
+          gitleaks git --config .gitleaks.toml --redact --verbose .
+          gitleaks dir --config .gitleaks.toml --redact --verbose .
+
+  validate-and-test:
+    name: Validate, Test & Package (Node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate plugin manifest & repo hygiene
+        run: node scripts/validate-plugin.mjs --strict-clean
+
+      - name: Run portable unit & worker tests
+        run: node scripts/ci-test.mjs
+
+      - name: Build & verify release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-release.mjs --out-dir dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          TAR_FILE="$(ls dist/orca-auto-compact-v*.tar.gz)"
+          ZIP_FILE="$(ls dist/orca-auto-compact-v*.zip)"
+          echo "--- Archive contents (${TAR_FILE}) ---"
+          CONTENTS="$(tar -tzf "${TAR_FILE}")"
+          echo "${CONTENTS}"
+          echo "${CONTENTS}" | grep -q '/orca-plugin\.json$'
+          echo "${CONTENTS}" | grep -q '/src/worker\.ts$'
+          echo "${CONTENTS}" | grep -q '/src/panel\.tsx$'
+          echo "${CONTENTS}" | grep -q '/LICENSE$'
+          echo "${CONTENTS}" | grep -q '/README\.md$'
+          echo "${CONTENTS}" | grep -q '/CHANGELOG\.md$'
+          if echo "${CONTENTS}" | grep -E '(\.test\.|\.check\.|/\.orca/|/\.git/|/scripts/)'; then
+            echo "ERROR: Forbidden non-distributable file leaked into archive!" >&2
+            exit 1
+          fi
+          python3 -m zipfile -t "${ZIP_FILE}"
+          test -s dist/RELEASE_NOTES.md
+
+  pre-commit-check:
+    name: Pre-commit & Config Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate TOML & YAML config syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml pre-commit
+          python3 - <<'PY'
+          import pathlib, tomllib, yaml
+
+          with open(".gitleaks.toml", "rb") as f:
+              tomllib.load(f)
+
+          yaml_files = [
+              ".pre-commit-config.yaml",
+              ".github/dependabot.yml",
+              *sorted(str(p) for p in pathlib.Path(".github/workflows").glob("*.yml")),
+          ]
+          for path in yaml_files:
+              with open(path, "r", encoding="utf-8") as f:
+                  yaml.safe_load(f)
+              print(f"[OK] Validated {path}")
+          print("[OK] Validated .gitleaks.toml")
+          PY
+
+      - name: Validate .pre-commit-config.yaml & run hygiene hooks
+        shell: bash
+        env:
+          SKIP: gitleaks,validate-plugin,ci-test,orca-plugin-test
+        run: |
+          set -euo pipefail
+          pre-commit validate-config .pre-commit-config.yaml
+          pre-commit run --all-files --show-diff-on-failure
