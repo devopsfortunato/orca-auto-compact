@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "auto-compact",
   "name": "Auto Compact",
-  "version": "0.2.1",
-  "description": "Automatically compacts idle CLI agent terminal sessions when live context usage crosses a configurable threshold (default 200k, or 150k once prompt cache TTL expires), protects model pricing cliffs, queues unfocused workspaces until focused, and configures native Claude and Codex auto-compaction on launch.",
+  "version": "0.3.0",
+  "description": "Intelligently compacts idle CLI agent terminal sessions with structured anchor focus prompts, phase-aware and stale-cache timing, adaptive prefix-relative thresholds, model pricing-cliff protection, optional Claude Read guardrails, and native launch configuration.",
   "author": {
     "name": "Alfonso Fortunato",
     "url": "https://github.com/devopsfortunato"
@@ -52,6 +52,14 @@
       {
         "event": "agent.launch.before",
         "onError": "pass"
+      },
+      {
+        "event": "agent.tool.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.after",
+        "onError": "pass"
       }
     ],
     "commands": [
@@ -67,7 +75,7 @@
     "statusBarItems": [
       {
         "id": "auto-compact-status",
-        "text": "Auto-Compact 200k",
+        "text": "Auto-Compact Auto",
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "Auto Compact threshold — click to toggle on or off",
@@ -177,6 +185,50 @@
         "description": "Show a desktop notification whenever Auto Compact triggers a compaction.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "structuredFocusPrompt",
+        "title": "Structured Focus Prompts",
+        "description": "Append deterministic, provenance-isolated preservation anchors (user rules, edited files, failing tests, and active goal) to /compact or /compress on focus-capable harnesses (Claude, OMP, Pi, Hermes).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "phaseAwareTriggers",
+        "title": "Phase-Aware Compaction Timing",
+        "description": "Compact early in the 85%-100% soft band after passing tests/commits or stuck error loops, allow a 1-turn grace deferral during active debugging (never past pricing cliffs), and defer likely end-of-session turns to cache TTL expiry.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "adaptivePrefixThreshold",
+        "title": "Adaptive Prefix-Relative Threshold",
+        "description": "Size each session's warm compaction threshold as observed static prefix plus working headroom (clamped 150k-240k and capped by model pricing cliffs) instead of a fixed token count.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "workingHeadroomTokens",
+        "title": "Working Headroom Tokens",
+        "description": "Working conversation headroom added above each session's observed static system and tool prefix when adaptive prefix-relative sizing is active (default 135000).",
+        "type": "integer",
+        "default": 135000,
+        "minimum": 50000,
+        "maximum": 500000
+      },
+      {
+        "key": "ompUseBackgroundHandoff",
+        "title": "OMP Background Handoff",
+        "description": "Send /compact handoff instead of blocking /compact for OMP sessions when structured focus prompts are enabled.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "claudeIngressGuardrails",
+        "title": "Claude Large-File Read Guardrail",
+        "description": "Automatically add a 400-line limit to unbounded local Claude Code Read calls targeting files larger than 250 KB via agent.tool.before.",
+        "type": "boolean",
+        "default": false
       }
     ]
   },

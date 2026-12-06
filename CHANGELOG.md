@@ -5,6 +5,20 @@ All notable changes to **Auto Compact for Orca** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-06
+
+### Added
+- **Structured anchor focus prompts (`structuredFocusPrompt`, default `true`):** Deterministic, zero-LLM transcript and live tool-event anchor extractor (`src/transcript_anchors.ts`) that appends single-line PTY-safe preservation instructions (verbatim user constraints, edited files, verified test/error state + failed approaches, lossless local transcript path pointer, and end-positioned active goal) strictly on verified focus-capable harnesses (`claude`, `omp`, `pi`, `hermes`). Non-focus harnesses (`opencode`, `opencode2`, `codex`, `grok`, `gemini`, `qwen-code`, `droid`, `kimi`) always receive bare `/compact` or `/compress`.
+- **Provenance isolation, anti-drift pinning & Hermes flag sanitization:** Reads standing user rules strictly from authenticated `role === 'user'` messages (scrubbing spoofed role headers to block compaction laundering), persists pre-Compaction-#1 canonical goals and constraints in `SessionLedger` across multi-round compactions, prefixes focus prompts with `Preserve:` to protect parser keywords, and strips Hermes `--preview`, `--dry-run`, and `--aggressive` flags anywhere in the argument string.
+- **Phase-aware 3-zone compaction timing (`phaseAwareTriggers`, default `true`):** Subscribes to observe-only `agent.tool.after` (`src/phase_detector.ts`) to classify live trajectories (`PHASE_COMPLETE`, `ACTIVE_DEBUG`, `STUCK_ERROR_LOOP`, `END_OF_SESSION_LIKELY`, `NEUTRAL`). Compacts early in the `85%–100%` Soft Band on clean task boundaries or stuck error loops (with failed-approach summaries), allows a 1-turn grace deferral during active debugging (max `+20k` slack, never crossing model pricing cliffs), and defers likely end-of-session turns to cache TTL expiry.
+- **Adaptive prefix-relative thresholds (`adaptivePrefixThreshold`, default `true`, `workingHeadroomTokens`, default `135,000`) & static prefix bloat diagnostics:** Sizes each session's warm compaction cap to `clamp(observedPrefix + workingHeadroom, 150k, 240k)` capped by hard model pricing cliffs (scaling headroom automatically for `<= 128k` context windows and falling back to `thresholdTokens` when unobserved), and surfaces an amber sidebar warning when static system + MCP tool schemas reach `>= 45k` tokens or `>= 30%` of effective cap.
+- **OMP background handoff (`ompUseBackgroundHandoff`, default `false`) & copyable `CLAUDE.md` snippet:** Opt-in `/compact handoff <focus>` support for non-blocking OMP compaction plus a read-only copyable `## Compact Instructions` snippet in the sidebar's collapsible **Advanced & CLAUDE.md** section for native mid-run Claude Code compactions (never mutating repository files).
+- **Opt-in local Claude Code large-file `Read` guardrail (`claudeIngressGuardrails`, default `false`):** Conservative `agent.tool.before` hook that injects `limit: 400` strictly on unbounded local Claude Code `Read` calls targeting files larger than `250 KB`, leaving normal source files, explicit `limit` calls, and non-Claude/WSL/SSH sessions untouched.
+- **Local v0.3 verification telemetry:** Tracks 3-turn post-compaction read-call amnesia ratios (`preCompactReadShare`, `postCompactReadShare`, `amnesiaAvgRatio`), short-tail `<10`-turn exited compactions (`wastedCompactionCount`), `focusPromptUsed`, `triggerReason`, and `phase` locally in Orca's plugin store with zero network calls and zero new capabilities.
+
+### Changed
+- **Refreshed v0.3 sidebar panel (`src/panel.tsx`) & status bar:** Added `[Auto] [150k] [200k] [220k] [250k]` threshold preset bar, `Smart focus` and `Phase triggers` toggles, live phase badges (`Clean boundary`, `Debugging`, `Error loop`, `Wrap-up`), adaptive/focus session indicators, amber static-prefix bloat alerts, summary amnesia & wasted-compaction telemetry pills, compact command/reason history tags, and a collapsed-by-default **Advanced & CLAUDE.md** section. Default status bar label updated to `Auto-Compact Auto` when adaptive sizing is active.
+
 ## [0.2.1] - 2026-12-06
 
 ### Added
@@ -40,5 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native Claude Code `CLAUDE_CODE_AUTO_COMPACT_WINDOW` injection via `agent.launch.before`.
 - Live Orca sidebar panel (`src/panel.tsx`) and status bar indicator with quick toggle and threshold presets.
 
-[0.2.1]: https://github.com/devopsfortunato/orca-auto-compact/compare/v0.1.0...v0.2.1
+[0.3.0]: https://github.com/devopsfortunato/orca-auto-compact/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/devopsfortunato/orca-auto-compact/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/devopsfortunato/orca-auto-compact/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/devopsfortunato/orca-auto-compact/releases/tag/v0.1.0

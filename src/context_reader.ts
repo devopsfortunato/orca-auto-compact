@@ -16,6 +16,8 @@ export interface ContextReading {
   contextWindow?: number
   /** Static non-message baseline tokens (system prompt + tools) when reported by the harness. */
   baselineTokens?: number
+  /** Best estimate of static system+tool prefix tokens when directly observable from the transcript/DB. */
+  observedPrefixTokens?: number
   estimated?: boolean
   /** Active model identifier reported by the harness transcript or database. */
   model?: string
@@ -23,6 +25,8 @@ export interface ContextReading {
   lastTurnAt?: number
   /** Prompt cache TTL in seconds detected from provider usage metadata (e.g. 3600 for Claude 1h, 300 for 5m). */
   cacheTtlSeconds?: number
+  /** Resolved local or WSL file path to the session transcript JSONL/JSON file when available. */
+  transcriptPath?: string
   source: string
 }
 
@@ -30,6 +34,7 @@ export interface ParsedTurnReading {
   contextTokens: number
   contextWindow?: number
   baselineTokens?: number
+  observedPrefixTokens?: number
   model?: string
   lastTurnAt?: number
   cacheTtlSeconds?: number
@@ -39,24 +44,28 @@ interface SqliteRow {
   [key: string]: unknown
 }
 
-function readTail(filePath: string, maxBytes = TAIL_BYTES): string {
+function readTailWithMeta(filePath: string, maxBytes = TAIL_BYTES): { text: string; truncated: boolean } {
   const fd = openSync(filePath, 'r')
   try {
     const size = statSync(filePath).size
     const start = Math.max(0, size - maxBytes)
     const len = size - start
-    if (len <= 0) return ''
+    if (len <= 0) return { text: '', truncated: false }
     const buf = Buffer.alloc(len)
     readSync(fd, buf, 0, len, start)
     const text = buf.toString('utf8')
     if (start > 0) {
       const nl = text.indexOf('\n')
-      return nl >= 0 ? text.slice(nl + 1) : ''
+      return { text: nl >= 0 ? text.slice(nl + 1) : '', truncated: true }
     }
-    return text
+    return { text, truncated: false }
   } finally {
     closeSync(fd)
   }
+}
+
+function readTail(filePath: string, maxBytes = TAIL_BYTES): string {
+  return readTailWithMeta(filePath, maxBytes).text
 }
 
 function findEntryRecursive(
@@ -209,7 +218,7 @@ export function parseOmpOrPiReading(text: string): ParsedTurnReading | null {
       if (snap && num(snap.promptTokens) > 0) {
         return {
           contextTokens: Math.round(num(snap.promptTokens)),
-          ...(nonMessage ? { baselineTokens: nonMessage } : {}),
+          ...(nonMessage ? { baselineTokens: nonMessage, observedPrefixTokens: nonMessage } : {}),
           ...(model ? { model } : {}),
           ...(lastTurnAt ? { lastTurnAt } : {})
         }
@@ -220,7 +229,7 @@ export function parseOmpOrPiReading(text: string): ParsedTurnReading | null {
     if (snap && num(snap.promptTokens) > 0) {
       return {
         contextTokens: Math.round(num(snap.promptTokens) + num(usage?.output)),
-        ...(nonMessage ? { baselineTokens: nonMessage } : {}),
+        ...(nonMessage ? { baselineTokens: nonMessage, observedPrefixTokens: nonMessage } : {}),
         ...(model ? { model } : {}),
         ...(lastTurnAt ? { lastTurnAt } : {})
       }
@@ -230,6 +239,7 @@ export function parseOmpOrPiReading(text: string): ParsedTurnReading | null {
       if (total > 0) {
         return {
           contextTokens: Math.round(total),
+          ...(nonMessage ? { baselineTokens: nonMessage, observedPrefixTokens: nonMessage } : {}),
           ...(model ? { model } : {}),
           ...(lastTurnAt ? { lastTurnAt } : {})
         }
@@ -238,6 +248,7 @@ export function parseOmpOrPiReading(text: string): ParsedTurnReading | null {
       if (sum > 0) {
         return {
           contextTokens: Math.round(sum),
+          ...(nonMessage ? { baselineTokens: nonMessage, observedPrefixTokens: nonMessage } : {}),
           ...(model ? { model } : {}),
           ...(lastTurnAt ? { lastTurnAt } : {})
         }
@@ -327,53 +338,142 @@ function extractClaudeCacheTtlSeconds(usage: Record<string, unknown>): number | 
   return undefined
 }
 
-export function parseClaudeReading(text: string): ParsedTurnReading | null {
-  const lines = text.split('\n')
-  let foundTokens: number | null = null
-  let foundModel: string | undefined
-  let foundTurnAt: number | undefined
-  let foundCacheTtl: number | undefined
+export interface ParseClaudeOptions {
+  /** Set true when text was sliced from a tail window (not byte 0) so early-turn heuristics are skipped. */
+  isTruncatedTail?: boolean
+  /** Optional total message count reported by the host (early-turn prefix detection applies when <= 2). */
+  messageCount?: number
+}
 
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
+function isClaudeCompactBoundary(obj: Record<string, unknown>): boolean {
+  const type = typeof obj.type === 'string' ? obj.type : ''
+  const subtype = typeof obj.subtype === 'string' ? obj.subtype : ''
+  if (type === 'compact_boundary' || type === 'microcompact_boundary') return true
+  if (type === 'system' && (subtype === 'compact_boundary' || subtype === 'microcompact_boundary')) {
+    return true
+  }
+  return false
+}
+
+function looksLikeClaudeUserEntry(line: string): boolean {
+  if (line.length <= 2048) {
+    return /"type"\s*:\s*"user"/.test(line)
+  }
+  return /"type"\s*:\s*"user"/.test(line.slice(0, 1024)) || /"type"\s*:\s*"user"/.test(line.slice(-512))
+}
+
+export function parseClaudeReading(text: string, options?: ParseClaudeOptions): ParsedTurnReading | null {
+  const lines = text.split('\n')
+  let latestTotal: number | null = null
+  let latestModel: string | undefined
+  let latestTurnAt: number | undefined
+  let latestCacheTtl: number | undefined
+
+  let firstTurnCacheRead = 0
+  let firstTurnPromptTokens = 0
+  let firstTurnTotal = 0
+  let assistantCount = 0
+  let userCount = 0
+  let awaitingPostCompactTurn = false
+  let postCompactPrefix: number | undefined
+
+  for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim()
-    if (!line || !line.includes('"usage"')) continue
+    if (!line) continue
+
+    const hasUsage = line.includes('"usage"')
+    const hasBoundary = line.includes('compact_boundary')
+
+    if (!hasUsage && !hasBoundary) {
+      if (userCount <= 3 && looksLikeClaudeUserEntry(line)) {
+        userCount += 1
+      }
+      continue
+    }
+
     let obj: Record<string, unknown>
     try {
       obj = JSON.parse(line)
     } catch {
       continue
     }
+
+    if (isClaudeCompactBoundary(obj)) {
+      awaitingPostCompactTurn = true
+      continue
+    }
+
+    if (obj.type === 'user') {
+      userCount += 1
+      continue
+    }
+
     if (obj.type !== 'assistant') continue
     const msg = obj.message as Record<string, unknown> | undefined
     if (!msg || msg.model === '<synthetic>') continue
     const usage = msg.usage as Record<string, unknown> | undefined
     if (!usage) continue
-    const total =
-      num(usage.input_tokens) +
-      num(usage.cache_creation_input_tokens) +
-      num(usage.cache_read_input_tokens) +
-      num(usage.output_tokens)
+
+    const inputTokens = num(usage.input_tokens)
+    const cacheCreation = num(usage.cache_creation_input_tokens)
+    const cacheRead = num(usage.cache_read_input_tokens)
+    const outputTokens = num(usage.output_tokens)
+    const promptTokens = Math.round(inputTokens + cacheCreation + cacheRead)
+    const total = Math.round(inputTokens + cacheCreation + cacheRead + outputTokens)
     if (total <= 0) continue
 
+    assistantCount += 1
+    if (assistantCount === 1) {
+      firstTurnCacheRead = Math.round(cacheRead)
+      firstTurnPromptTokens = promptTokens
+      firstTurnTotal = total
+    }
+
+    if (awaitingPostCompactTurn) {
+      const candidate = cacheRead > 0 ? Math.round(cacheRead) : promptTokens > 0 ? promptTokens : total
+      if (candidate > 0) {
+        postCompactPrefix = candidate
+      }
+      awaitingPostCompactTurn = false
+    }
+
+    latestTotal = total
+    latestModel = extractModelName(msg.model)
+    latestTurnAt = parseTimestampMs(obj.timestamp) ?? parseTimestampMs(msg.timestamp)
     const ttl = extractClaudeCacheTtlSeconds(usage)
-    if (foundTokens === null) {
-      foundTokens = Math.round(total)
-      foundModel = extractModelName(msg.model)
-      foundTurnAt = parseTimestampMs(obj.timestamp) ?? parseTimestampMs(msg.timestamp)
-      foundCacheTtl = ttl
-      if (foundCacheTtl !== undefined) break
-    } else if (foundCacheTtl === undefined && ttl !== undefined) {
-      foundCacheTtl = ttl
-      break
+    if (ttl !== undefined) {
+      latestCacheTtl = ttl
     }
   }
 
-  if (foundTokens === null) return null
+  if (latestTotal === null) return null
+
+  let observedPrefixTokens: number | undefined
+  const isEarlyTurn =
+    !options?.isTruncatedTail &&
+    (options?.messageCount !== undefined
+      ? options.messageCount >= 0 && options.messageCount <= 2
+      : assistantCount <= 2 && userCount <= 2)
+  if (postCompactPrefix !== undefined && postCompactPrefix > 0) {
+    observedPrefixTokens = postCompactPrefix
+  } else if (isEarlyTurn) {
+    const earlyCandidate =
+      firstTurnCacheRead > 0
+        ? firstTurnCacheRead
+        : firstTurnPromptTokens > 0
+          ? firstTurnPromptTokens
+          : firstTurnTotal
+    if (earlyCandidate > 0) {
+      observedPrefixTokens = earlyCandidate
+    }
+  }
+
   return {
-    contextTokens: foundTokens,
-    ...(foundModel ? { model: foundModel } : {}),
-    ...(foundTurnAt ? { lastTurnAt: foundTurnAt } : {}),
-    ...(foundCacheTtl !== undefined ? { cacheTtlSeconds: foundCacheTtl } : {})
+    contextTokens: latestTotal,
+    ...(observedPrefixTokens !== undefined ? { observedPrefixTokens } : {}),
+    ...(latestModel ? { model: latestModel } : {}),
+    ...(latestTurnAt ? { lastTurnAt: latestTurnAt } : {}),
+    ...(latestCacheTtl !== undefined ? { cacheTtlSeconds: latestCacheTtl } : {})
   }
 }
 
@@ -796,14 +896,36 @@ async function readOpenCodeContext(
   return null
 }
 
-async function readHermesContext(sessionId: string, homes: readonly string[]): Promise<ContextReading | null> {
+async function readHermesContext(
+  sessionId: string,
+  homes: readonly string[],
+  hostId?: string,
+  explicitHome?: string
+): Promise<ContextReading | null> {
   const dbCandidates: string[] = []
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+  const sessionRoots: string[] = []
+  if (!explicitHome && process.platform === 'win32' && process.env.LOCALAPPDATA) {
     dbCandidates.push(join(process.env.LOCALAPPDATA, 'hermes', 'state.db'))
+    sessionRoots.push(join(process.env.LOCALAPPDATA, 'hermes', 'sessions'))
   }
   for (const home of homes) {
     dbCandidates.push(join(home, '.hermes', 'state.db'))
+    sessionRoots.push(join(home, '.hermes', 'sessions'))
   }
+
+  const transcriptPath = cachedFind(
+    `hermes-transcript:${hostId ?? 'local'}:${sessionId}`,
+    sessionRoots,
+    (name, isDir) =>
+      !isDir &&
+      (name === `${sessionId}.json` ||
+        name === `${sessionId}.jsonl` ||
+        name.endsWith(`_${sessionId}.json`) ||
+        name.endsWith(`_${sessionId}.jsonl`) ||
+        name.endsWith(`-${sessionId}.json`) ||
+        name.endsWith(`-${sessionId}.jsonl`)),
+    2
+  )
 
   for (const dbPath of dbCandidates) {
     const db = await openSqliteReadOnly(dbPath)
@@ -814,7 +936,7 @@ async function readHermesContext(sessionId: string, homes: readonly string[]): P
       let sysChars = 0
       try {
         const sessRow = db.get(
-          'SELECT model, last_activity_at, started_at, LENGTH(COALESCE(system_prompt, "")) AS sc FROM sessions WHERE id = ?',
+          "SELECT model, last_activity_at, started_at, LENGTH(COALESCE(system_prompt, '')) AS sc FROM sessions WHERE id = ?",
           sessionId
         )
         if (sessRow) {
@@ -825,12 +947,17 @@ async function readHermesContext(sessionId: string, homes: readonly string[]): P
       } catch {
         // Older Hermes schema without last_activity_at/model columns.
         try {
-          const sysRow = db.get('SELECT LENGTH(COALESCE(system_prompt, "")) AS sc FROM sessions WHERE id = ?', sessionId)
+          const sysRow = db.get("SELECT LENGTH(COALESCE(system_prompt, '')) AS sc FROM sessions WHERE id = ?", sessionId)
           sysChars = num(sysRow?.sc)
         } catch {
           // Ignore
         }
       }
+
+      const sysBaseline = sysChars > 0 ? Math.round(sysChars / 4) : 0
+      const baselineFields =
+        sysBaseline > 0 ? { baselineTokens: sysBaseline, observedPrefixTokens: sysBaseline } : {}
+      const transcriptFields = transcriptPath ? { transcriptPath } : {}
 
       const exactRow = db.get(
         'SELECT SUM(token_count) AS tok, MAX(timestamp) AS ts FROM messages WHERE session_id = ? AND (compacted IS NULL OR compacted = 0) AND token_count IS NOT NULL',
@@ -840,8 +967,10 @@ async function readHermesContext(sessionId: string, homes: readonly string[]): P
         const msgTs = parseTimestampMs(exactRow.ts) ?? lastTurnAt
         return {
           contextTokens: Math.round(num(exactRow.tok)),
+          ...baselineFields,
           ...(model ? { model } : {}),
           ...(msgTs ? { lastTurnAt: msgTs } : {}),
+          ...transcriptFields,
           source: 'hermes'
         }
       }
@@ -856,9 +985,11 @@ async function readHermesContext(sessionId: string, homes: readonly string[]): P
         if (est > 0) {
           return {
             contextTokens: est,
+            ...baselineFields,
             estimated: true,
             ...(model ? { model } : {}),
             ...(msgTs ? { lastTurnAt: msgTs } : {}),
+            ...transcriptFields,
             source: 'hermes'
           }
         }
@@ -875,17 +1006,19 @@ async function readHermesContext(sessionId: string, homes: readonly string[]): P
 function withFileTimestampFallback(
   parsed: ParsedTurnReading | null,
   filePath: string,
-  source: string
+  source: string,
+  includeTranscriptPath = true
 ): ContextReading | null {
   if (!parsed) return null
-  if (parsed.lastTurnAt) return { ...parsed, source }
+  const pathField = includeTranscriptPath ? { transcriptPath: filePath } : {}
+  if (parsed.lastTurnAt) return { ...parsed, ...pathField, source }
   try {
     const mtimeMs = Math.round(statSync(filePath).mtimeMs)
-    if (mtimeMs > 0) return { ...parsed, lastTurnAt: mtimeMs, source }
+    if (mtimeMs > 0) return { ...parsed, lastTurnAt: mtimeMs, ...pathField, source }
   } catch {
     // Ignore stat errors; keep reading without fallback timestamp.
   }
-  return { ...parsed, source }
+  return { ...parsed, ...pathField, source }
 }
 
 /**
@@ -945,7 +1078,12 @@ export async function readSessionContextTokens(
         2
       )
       if (!file) return null
-      return withFileTimestampFallback(parseClaudeReading(readTail(file)), file, 'claude')
+      const tail = readTailWithMeta(file)
+      return withFileTimestampFallback(
+        parseClaudeReading(tail.text, { isTruncatedTail: tail.truncated }),
+        file,
+        'claude'
+      )
     }
 
     if (kind === 'opencode' || kind === 'opencode2') {
@@ -962,14 +1100,19 @@ export async function readSessionContextTokens(
       if (!dir) return null
       try {
         const signalsPath = join(dir, 'signals.json')
-        return withFileTimestampFallback(parseGrokSignals(readFileSync(signalsPath, 'utf8')), signalsPath, 'grok')
+        return withFileTimestampFallback(
+          parseGrokSignals(readFileSync(signalsPath, 'utf8')),
+          signalsPath,
+          'grok',
+          false
+        )
       } catch {
         return null
       }
     }
 
     if (kind === 'hermes') {
-      return await readHermesContext(sessionId, homes)
+      return await readHermesContext(sessionId, homes, hostId, explicitHome)
     }
 
     if (kind === 'gemini') {

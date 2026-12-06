@@ -1,14 +1,37 @@
-// Auto Compact worker: watches CLI agent status & workspace focus changes, reads exact
-// last-turn context tokens, model IDs, and cache TTL metadata from local & WSL transcripts
-// across all supported Orca harnesses, protects model pricing cliffs, opportunistically
-// compacts stale-cache idle sessions at a lower threshold, guards against prefix-floor
-// thrashing and compaction loops, queues unfocused-workspace compactions until focused,
-// and configures native Claude and Codex auto-compaction on launch.
-import type { OrcaWorkerApi } from 'orca/worker'
+// Auto Compact worker: watches CLI agent status, tool trajectory & workspace focus changes,
+// reads exact last-turn context tokens, static prefix baselines, model IDs, and cache TTL metadata
+// from local & WSL transcripts across all supported Orca harnesses, builds capability-gated
+// provenance-isolated focus prompts, runs phase-aware 3-zone & stale-cache timing with adaptive
+// prefix-relative thresholds, protects model pricing cliffs, optionally guards local Claude Read
+// calls on >250 KB files, queues unfocused-workspace compactions until focused, and configures
+// native Claude and Codex auto-compaction on launch.
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { readSessionContextTokens, type ContextReading } from './context_reader'
+import {
+  CLAUDE_MD_COMPACT_SNIPPET,
+  buildFocusCompactCommand,
+  extractTranscriptAnchors,
+  isFocusCapableAgent,
+  type AnchorToolSignal,
+  type CanonicalSessionAnchors,
+  type ExtractedAnchors
+} from './transcript_anchors'
+import {
+  DEFAULT_WORKING_HEADROOM_TOKENS,
+  ToolEventTracker,
+  classifySessionPhase,
+  computeAdaptiveThreshold,
+  evaluateClaudeIngressGuardrail,
+  evaluatePhaseTrigger,
+  isStaticPrefixBloated,
+  type PhaseTriggerDecisionKind,
+  type PhaseTriggerResult,
+  type RecordedToolEvent
+} from './phase_detector'
 import type {
   AutoCompactSettings,
   CompactionRecord,
+  SessionPhase,
   Snapshot,
   TrackedSession
 } from './protocol'
@@ -71,7 +94,13 @@ const DEFAULTS: AutoCompactSettings = {
   ttlAwareCompaction: true,
   ttlThresholdTokens: 150_000,
   ttlMinutesOverride: 0,
-  notifyOnCompact: true
+  notifyOnCompact: true,
+  structuredFocusPrompt: true,
+  phaseAwareTriggers: true,
+  adaptivePrefixThreshold: true,
+  workingHeadroomTokens: DEFAULT_WORKING_HEADROOM_TOKENS,
+  ompUseBackgroundHandoff: false,
+  claudeIngressGuardrails: false
 }
 
 export interface SessionLedger {
@@ -84,6 +113,16 @@ export interface SessionLedger {
   hasDippedBelowThreshold?: boolean
   /** Lowest baseline / post-compaction floor observed below threshold for this session. */
   observedFloorTokens?: number | null
+  /** Best observed static system + MCP tool-schema prefix tokens for this session. */
+  observedPrefixTokens?: number | null
+  /** Pre-Compaction-#1 canonical goal pinned verbatim across subsequent compaction rounds. */
+  canonicalGoal?: string | null
+  /** Pre-Compaction-#1 canonical user constraints pinned verbatim across subsequent compaction rounds. */
+  canonicalConstraints?: string[]
+  /** True once the 1-turn ACTIVE_DEBUG grace deferral has been consumed above effectiveThreshold. */
+  debugGraceUsed?: boolean
+  /** Completed idle turns observed since the most recent compaction for this session. */
+  turnsSinceLastCompact?: number
 }
 
 export interface PendingCompaction {
@@ -97,6 +136,8 @@ export interface PendingCompaction {
   queuedAt: number
   reason: string
   staleCache?: boolean
+  triggerReason?: PhaseTriggerDecisionKind | string
+  phase?: SessionPhase
 }
 
 interface PersistedState {
@@ -161,10 +202,24 @@ export function deactivate(): void {
   activeDeactivators.clear()
 }
 
+const COMMAND_ANSI_RE = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g
+const COMMAND_CONTROL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u2028\u2029]/g
+
+function sanitizeSingleLineCommand(raw: string): string {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .replace(COMMAND_ANSI_RE, '')
+    .replace(COMMAND_CONTROL_RE, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
 export function resolveCompactCommand(agent: string, setting: string): string {
-  const trimmed = setting.trim()
-  if (trimmed && trimmed.toLowerCase() !== 'auto') return trimmed
-  return COMPRESS_AGENTS.has(agent.toLowerCase()) ? '/compress' : '/compact'
+  const sanitized = sanitizeSingleLineCommand(setting)
+  if (sanitized && sanitized.toLowerCase() !== 'auto') return sanitized
+  const normAgent = typeof agent === 'string' ? agent.trim().toLowerCase() : ''
+  return COMPRESS_AGENTS.has(normAgent) ? '/compress' : '/compact'
 }
 
 export function getModelCliffCap(model: string | null | undefined): ModelCliffRule | null {
@@ -189,6 +244,30 @@ export function resolveObservedFloor(
     }
   }
   return floor
+}
+
+export function resolveObservedPrefix(
+  ledger: SessionLedger | undefined,
+  reading?: Pick<ContextReading, 'observedPrefixTokens' | 'baselineTokens'> | null
+): number | null {
+  const fresh = reading?.observedPrefixTokens ?? reading?.baselineTokens
+  if (typeof fresh === 'number' && Number.isFinite(fresh) && fresh > 0) {
+    return Math.round(fresh)
+  }
+  const stored = ledger?.observedPrefixTokens
+  if (typeof stored === 'number' && Number.isFinite(stored) && stored > 0) {
+    return Math.round(stored)
+  }
+  return null
+}
+
+export function computeSoftThreshold(effectiveThreshold: number, floorSafeMin?: number | null): number {
+  const eff = Math.max(1, Math.round(effectiveThreshold))
+  const floor =
+    typeof floorSafeMin === 'number' && Number.isFinite(floorSafeMin) && floorSafeMin > 0
+      ? Math.round(floorSafeMin)
+      : 0
+  return Math.min(eff, Math.max(floor, Math.round(eff * 0.85)))
 }
 
 export function resolveCacheTtlMs(
@@ -232,28 +311,65 @@ export function resolveEffectiveThreshold(
   settings: AutoCompactSettings,
   model?: string | null,
   floorTokens?: number | null,
-  cacheExpired = false
+  cacheExpired = false,
+  adaptiveOpts?: { observedPrefixTokens?: number | null; contextWindow?: number | null }
 ): {
   effectiveThreshold: number
   baseThreshold: number
   normalEffectiveThreshold: number
+  hardCliffCap: number | null
+  floorSafeMin: number | null
   cliffCapReason: string | null
   floorGuarded: boolean
   ttlLowered: boolean
+  adaptiveApplied: boolean
 } {
-  let baseThreshold = settings.thresholdTokens
-  let cliffCapReason: string | null = null
   let hardCliffCap: number | null = null
+  let cliffLabel: string | null = null
   if (settings.respectModelCliffs) {
     const cliff = getModelCliffCap(model)
     if (cliff) {
       hardCliffCap = cliff.safeCapTokens
-      if (cliff.safeCapTokens < baseThreshold) {
-        baseThreshold = cliff.safeCapTokens
-        cliffCapReason = cliff.label
-      }
+      cliffLabel = cliff.label
     }
   }
+
+  const adaptiveEnabled = settings.adaptivePrefixThreshold === true
+  const workingHeadroom =
+    typeof settings.workingHeadroomTokens === 'number' && Number.isFinite(settings.workingHeadroomTokens)
+      ? settings.workingHeadroomTokens
+      : DEFAULT_WORKING_HEADROOM_TOKENS
+  const rawPrefix = adaptiveOpts?.observedPrefixTokens
+  const hasObservedPrefix = typeof rawPrefix === 'number' && Number.isFinite(rawPrefix) && rawPrefix > 0
+  const canUseAdaptive = adaptiveEnabled && hasObservedPrefix
+
+  let warmPreCliffTarget = settings.thresholdTokens
+  let baseThreshold = settings.thresholdTokens
+  let adaptiveWarmApplied = false
+
+  if (canUseAdaptive) {
+    const preCliff = computeAdaptiveThreshold({
+      observedPrefixTokens: rawPrefix!,
+      workingHeadroomTokens: workingHeadroom,
+      contextWindow: adaptiveOpts?.contextWindow ?? null,
+      hardCliffCap: null,
+      fallbackThreshold: settings.thresholdTokens
+    })
+    const capped = computeAdaptiveThreshold({
+      observedPrefixTokens: rawPrefix!,
+      workingHeadroomTokens: workingHeadroom,
+      contextWindow: adaptiveOpts?.contextWindow ?? null,
+      hardCliffCap,
+      fallbackThreshold: settings.thresholdTokens
+    })
+    warmPreCliffTarget = preCliff.target
+    baseThreshold = capped.target
+    adaptiveWarmApplied = capped.adaptiveApplied
+  } else if (hardCliffCap !== null && hardCliffCap < baseThreshold) {
+    baseThreshold = hardCliffCap
+  }
+
+  const cliffCapReason = hardCliffCap !== null && hardCliffCap < warmPreCliffTarget ? cliffLabel : null
 
   let safeMin: number | null = null
   if (typeof floorTokens === 'number' && Number.isFinite(floorTokens) && floorTokens > 0) {
@@ -268,7 +384,8 @@ export function resolveEffectiveThreshold(
     safeMin !== null && safeMin > baseThreshold ? safeMin : baseThreshold
 
   let targetThreshold = baseThreshold
-  if (settings.ttlAwareCompaction && cacheExpired) {
+  const staleLoweringActive = Boolean(settings.ttlAwareCompaction && cacheExpired)
+  if (staleLoweringActive) {
     targetThreshold = Math.min(baseThreshold, settings.ttlThresholdTokens)
     if (hardCliffCap !== null) {
       targetThreshold = Math.min(targetThreshold, hardCliffCap)
@@ -285,17 +402,19 @@ export function resolveEffectiveThreshold(
     effectiveThreshold = Math.min(effectiveThreshold, hardCliffCap)
   }
 
-  const ttlLowered =
-    Boolean(settings.ttlAwareCompaction && cacheExpired) &&
-    effectiveThreshold < normalEffectiveThreshold
+  const ttlLowered = staleLoweringActive && effectiveThreshold < normalEffectiveThreshold
+  const adaptiveApplied = adaptiveWarmApplied && !staleLoweringActive
 
   return {
     effectiveThreshold,
     baseThreshold,
     normalEffectiveThreshold,
+    hardCliffCap,
+    floorSafeMin: safeMin,
     cliffCapReason,
     floorGuarded,
-    ttlLowered
+    ttlLowered,
+    adaptiveApplied
   }
 }
 
@@ -657,7 +776,8 @@ function parseSettings(raw: Record<string, unknown>): AutoCompactSettings {
     thresholdTokens: asInt(raw.thresholdTokens, DEFAULTS.thresholdTokens, 20_000, 2_000_000),
     deltaTokens: asInt(raw.deltaTokens, DEFAULTS.deltaTokens, 0, 1_000_000),
     cooldownSeconds: asInt(raw.cooldownSeconds, DEFAULTS.cooldownSeconds, 10, 3600),
-    compactCommand: asStr(raw.compactCommand, DEFAULTS.compactCommand).trim() || DEFAULTS.compactCommand,
+    compactCommand:
+      sanitizeSingleLineCommand(asStr(raw.compactCommand, DEFAULTS.compactCommand)) || DEFAULTS.compactCommand,
     agents: asStr(raw.agents, DEFAULTS.agents),
     injectClaudeEnv: asBool(raw.injectClaudeEnv, DEFAULTS.injectClaudeEnv),
     injectCodexFlag: asBool(raw.injectCodexFlag, DEFAULTS.injectCodexFlag),
@@ -665,7 +785,13 @@ function parseSettings(raw: Record<string, unknown>): AutoCompactSettings {
     ttlAwareCompaction: asBool(raw.ttlAwareCompaction, DEFAULTS.ttlAwareCompaction),
     ttlThresholdTokens: asInt(raw.ttlThresholdTokens, DEFAULTS.ttlThresholdTokens, 50_000, 1_000_000),
     ttlMinutesOverride: asInt(raw.ttlMinutesOverride, DEFAULTS.ttlMinutesOverride, 0, 180),
-    notifyOnCompact: asBool(raw.notifyOnCompact, DEFAULTS.notifyOnCompact)
+    notifyOnCompact: asBool(raw.notifyOnCompact, DEFAULTS.notifyOnCompact),
+    structuredFocusPrompt: asBool(raw.structuredFocusPrompt, DEFAULTS.structuredFocusPrompt),
+    phaseAwareTriggers: asBool(raw.phaseAwareTriggers, DEFAULTS.phaseAwareTriggers),
+    adaptivePrefixThreshold: asBool(raw.adaptivePrefixThreshold, DEFAULTS.adaptivePrefixThreshold),
+    workingHeadroomTokens: asInt(raw.workingHeadroomTokens, DEFAULTS.workingHeadroomTokens, 50_000, 500_000),
+    ompUseBackgroundHandoff: asBool(raw.ompUseBackgroundHandoff, DEFAULTS.ompUseBackgroundHandoff),
+    claudeIngressGuardrails: asBool(raw.claudeIngressGuardrails, DEFAULTS.claudeIngressGuardrails)
   }
 }
 
@@ -697,26 +823,47 @@ export function shouldCompact(
   ledger: SessionLedger | undefined,
   settings: AutoCompactSettings,
   now: number,
-  options?: { model?: string | null; baselineTokens?: number | null; cacheExpired?: boolean }
+  options?: {
+    model?: string | null
+    baselineTokens?: number | null
+    cacheExpired?: boolean
+    observedPrefixTokens?: number | null
+    contextWindow?: number | null
+    thresholdOverride?: number | null
+  }
 ): boolean {
   if (!settings.enabled || contextTokens === null) return false
   const floorTokens = resolveObservedFloor(ledger, options?.baselineTokens)
+  const observedPrefixTokens =
+    options?.observedPrefixTokens !== undefined
+      ? options.observedPrefixTokens
+      : resolveObservedPrefix(ledger, { baselineTokens: options?.baselineTokens })
   const { effectiveThreshold } = resolveEffectiveThreshold(
     settings,
     options?.model,
     floorTokens,
-    Boolean(options?.cacheExpired)
+    Boolean(options?.cacheExpired),
+    {
+      observedPrefixTokens,
+      contextWindow: options?.contextWindow ?? null
+    }
   )
-  if (contextTokens < effectiveThreshold) return false
+  const activeThreshold =
+    typeof options?.thresholdOverride === 'number' &&
+    Number.isFinite(options.thresholdOverride) &&
+    options.thresholdOverride > 0
+      ? Math.round(options.thresholdOverride)
+      : effectiveThreshold
+  if (contextTokens < activeThreshold) return false
   if (!ledger || ledger.count === 0) return true
   if (now - ledger.lastCompactedAt < settings.cooldownSeconds * 1000) return false
-  // Allow re-compacting once context genuinely dipped strictly below effectiveThreshold after
+  // Allow re-compacting once context genuinely dipped strictly below activeThreshold after
   // the last compaction and climbed back over it. Checking postCompactionMinTokens prevents
   // a session that dropped only under the fresh threshold (e.g. 200k -> 155k) from looping
-  // every TTL window once cache expires and effectiveThreshold drops to 150k.
+  // every TTL window once cache expires and activeThreshold drops to 150k.
   const dippedBelowEffective =
     Boolean(ledger.hasDippedBelowThreshold) &&
-    (ledger.postCompactionMinTokens == null || ledger.postCompactionMinTokens < effectiveThreshold)
+    (ledger.postCompactionMinTokens == null || ledger.postCompactionMinTokens < activeThreshold)
   if (dippedBelowEffective) return true
   // Otherwise (e.g. a weak compaction that left context above threshold):
   // if deltaTokens === 0, require a real dip below threshold first so a flat context cannot
@@ -726,8 +873,9 @@ export function shouldCompact(
 }
 
 /**
- * Updates per-session dip/floor tracking and backfills `tokensAfter` on recent compaction
- * records when a post-compaction context drop is observed. Returns true if state changed.
+ * Updates per-session dip/floor/prefix tracking, resets ACTIVE_DEBUG grace once below softThreshold,
+ * and backfills `tokensAfter` on recent compaction records when a post-compaction context drop is
+ * observed. Returns true if state changed.
  */
 export function observeSessionContext(
   state: PersistedState,
@@ -736,12 +884,24 @@ export function observeSessionContext(
     contextTokens: number | null
     effectiveThreshold: number
     baseThreshold: number
+    softThreshold?: number
     baselineTokens?: number | null
+    observedPrefixTokens?: number | null
     messageCount?: number
     now: number
   }
 ): boolean {
-  const { sessionId, contextTokens, effectiveThreshold, baseThreshold, baselineTokens, messageCount, now } = args
+  const {
+    sessionId,
+    contextTokens,
+    effectiveThreshold,
+    baseThreshold,
+    softThreshold,
+    baselineTokens,
+    observedPrefixTokens,
+    messageCount,
+    now
+  } = args
   if (contextTokens === null || contextTokens <= 0) return false
   let dirty = false
   let ledger = state.bySession[sessionId]
@@ -751,6 +911,12 @@ export function observeSessionContext(
     typeof baselineTokens === 'number' && Number.isFinite(baselineTokens) && baselineTokens > 0
       ? Math.round(baselineTokens)
       : null
+  const freshPrefix =
+    typeof observedPrefixTokens === 'number' &&
+    Number.isFinite(observedPrefixTokens) &&
+    observedPrefixTokens > 0
+      ? Math.round(observedPrefixTokens)
+      : explicitBaseline
   const earlyBaseline =
     typeof messageCount === 'number' && messageCount > 0 && messageCount <= 4 && contextTokens < baseThreshold
       ? contextTokens
@@ -810,6 +976,31 @@ export function observeSessionContext(
     }
   }
 
+  if (freshPrefix !== null) {
+    if (!ledger) {
+      ledger = {
+        lastCompactedAt: 0,
+        lastCompactedTokens: 0,
+        count: 0,
+        observedPrefixTokens: freshPrefix
+      }
+      state.bySession[sessionId] = ledger
+      dirty = true
+    } else if (ledger.observedPrefixTokens !== freshPrefix) {
+      ledger.observedPrefixTokens = freshPrefix
+      dirty = true
+    }
+  }
+
+  const graceResetCutoff =
+    typeof softThreshold === 'number' && Number.isFinite(softThreshold) && softThreshold > 0
+      ? softThreshold
+      : effectiveThreshold
+  if (ledger?.debugGraceUsed && contextTokens < graceResetCutoff) {
+    ledger.debugGraceUsed = false
+    dirty = true
+  }
+
   // Backfill `tokensAfter` on the most recent matching CompactionRecord when context drops.
   const recentRec = state.history.find(
     (rec) => rec.sessionId === sessionId && rec.tokens > 0 && now - rec.at >= 0 && now - rec.at <= BACKFILL_WINDOW_MS
@@ -832,6 +1023,257 @@ export function observeSessionContext(
   }
 
   return dirty
+}
+
+function getSessionToolEvents(
+  tracker: ToolEventTracker,
+  terminalId: string | null | undefined,
+  workspaceId: string | null | undefined
+): readonly RecordedToolEvent[] {
+  const normTerm = typeof terminalId === 'string' && terminalId.trim() ? terminalId.trim() : null
+  if (normTerm) {
+    const byTerm = tracker.getEvents(normTerm, null)
+    if (byTerm.length > 0) return byTerm
+    // Only fall back to workspace events that were not emitted by a different sibling terminal.
+    const byWs = tracker.getEvents(null, workspaceId)
+    return byWs.filter((ev) => ev.terminalId === null || ev.terminalId === normTerm)
+  }
+  // When terminalId is unresolved, only consume terminal-less workspace events so sibling
+  // terminals in the same workspace cannot leak phases or errors into this session.
+  return tracker.getEvents(null, workspaceId).filter((ev) => ev.terminalId === null)
+}
+
+function toAnchorToolSignals(events: readonly RecordedToolEvent[]): AnchorToolSignal[] {
+  return events.map((ev) => ({
+    tool: ev.tool,
+    filePath: ev.filePath,
+    command: ev.command,
+    failed: ev.failed,
+    errorSnippet: ev.errorSnippet,
+    timestamp: ev.at
+  }))
+}
+
+function buildFailedApproachesSummary(events: readonly RecordedToolEvent[]): string | null {
+  const failed = events.filter((e) => e.failed && e.category !== 'read').slice(-3)
+  if (failed.length === 0) return null
+  const parts: string[] = []
+  const seen = new Set<string>()
+  for (const ev of failed) {
+    const label = ev.command || ev.filePath || ev.tool
+    const text = ev.errorSnippet ? `${label} (${ev.errorSnippet})` : label
+    const key = text.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      parts.push(text)
+    }
+  }
+  return parts.length > 0 ? `Failed approaches: ${parts.join(' | ')}` : null
+}
+
+function advancePostCompactTracking(
+  state: PersistedState,
+  tracker: ToolEventTracker,
+  sessionId: string
+): boolean {
+  const ledger = state.bySession[sessionId]
+  if (!ledger || ledger.count <= 0) return false
+  const nextTurns = (ledger.turnsSinceLastCompact ?? 0) + 1
+  ledger.turnsSinceLastCompact = nextTurns
+
+  const latestRec = state.history.find((rec) => rec.sessionId === sessionId)
+  const win = tracker.recordTurnComplete(sessionId)
+  if (latestRec) {
+    latestRec.turnsAfterCompact = nextTurns
+    if (win && win.postTotalCalls > 0) {
+      latestRec.postCompactReadShare = win.postReadShare
+    }
+  }
+  return true
+}
+
+interface SessionEvalResult {
+  dirty: boolean
+  eligible: boolean
+  staleCache: boolean
+  thresholdInfo: ReturnType<typeof resolveEffectiveThreshold>
+  softThreshold: number
+  phaseDecision: PhaseTriggerResult | null
+  triggerThreshold: number
+}
+
+function evaluateSessionInState(
+  state: PersistedState,
+  args: {
+    sessionId: string
+    contextTokens: number | null
+    model: string | null
+    reading: ContextReading | null
+    messageCount?: number
+    settings: AutoCompactSettings
+    phase: SessionPhase
+    cacheStale: boolean
+    now: number
+    allowAutoTrigger?: boolean
+  }
+): SessionEvalResult {
+  const {
+    sessionId,
+    contextTokens,
+    model,
+    reading,
+    messageCount,
+    settings,
+    phase,
+    cacheStale,
+    now,
+    allowAutoTrigger = true
+  } = args
+
+  const floorBefore = resolveObservedFloor(state.bySession[sessionId], reading?.baselineTokens)
+  const prefixBefore = resolveObservedPrefix(state.bySession[sessionId], reading)
+  const preThreshold = resolveEffectiveThreshold(settings, model, floorBefore, cacheStale, {
+    observedPrefixTokens: prefixBefore,
+    contextWindow: reading?.contextWindow ?? null
+  })
+  const preSoft = computeSoftThreshold(preThreshold.effectiveThreshold, preThreshold.floorSafeMin)
+
+  let dirty = observeSessionContext(state, {
+    sessionId,
+    contextTokens,
+    effectiveThreshold: preThreshold.effectiveThreshold,
+    baseThreshold: preThreshold.baseThreshold,
+    softThreshold: preSoft,
+    baselineTokens: reading?.baselineTokens,
+    observedPrefixTokens: reading?.observedPrefixTokens ?? reading?.baselineTokens ?? null,
+    messageCount,
+    now
+  })
+
+  const ledger = state.bySession[sessionId]
+  const floorTokens = resolveObservedFloor(ledger, reading?.baselineTokens)
+  const observedPrefixTokens = resolveObservedPrefix(ledger, reading)
+  const thresholdInfo = resolveEffectiveThreshold(settings, model, floorTokens, cacheStale, {
+    observedPrefixTokens,
+    contextWindow: reading?.contextWindow ?? null
+  })
+  const softThreshold = computeSoftThreshold(thresholdInfo.effectiveThreshold, thresholdInfo.floorSafeMin)
+
+  if (contextTokens === null) {
+    return {
+      dirty,
+      eligible: false,
+      staleCache: false,
+      thresholdInfo,
+      softThreshold,
+      phaseDecision: null,
+      triggerThreshold: thresholdInfo.effectiveThreshold
+    }
+  }
+
+  const phaseDecision = evaluatePhaseTrigger({
+    contextTokens,
+    effectiveThreshold: thresholdInfo.effectiveThreshold,
+    hardCliffCap: thresholdInfo.hardCliffCap,
+    floorSafeMin: thresholdInfo.floorSafeMin,
+    phase,
+    cacheStale,
+    phaseAwareTriggers: settings.phaseAwareTriggers,
+    debugGraceUsed: Boolean(ledger?.debugGraceUsed),
+    now
+  })
+
+  if (!allowAutoTrigger) {
+    return {
+      dirty,
+      eligible: false,
+      staleCache: false,
+      thresholdInfo,
+      softThreshold: phaseDecision.softThreshold,
+      phaseDecision,
+      triggerThreshold: thresholdInfo.effectiveThreshold
+    }
+  }
+
+  if (phaseDecision.consumeDebugGrace) {
+    const wouldCompactNow = shouldCompact(contextTokens, state.bySession[sessionId], settings, now, {
+      model,
+      baselineTokens: reading?.baselineTokens,
+      observedPrefixTokens,
+      contextWindow: reading?.contextWindow ?? null,
+      cacheExpired: cacheStale,
+      thresholdOverride: thresholdInfo.effectiveThreshold
+    })
+    if (wouldCompactNow) {
+      const targetLedger = state.bySession[sessionId]
+      if (targetLedger) {
+        if (!targetLedger.debugGraceUsed) {
+          targetLedger.debugGraceUsed = true
+          dirty = true
+        }
+      } else {
+        state.bySession[sessionId] = {
+          lastCompactedAt: 0,
+          lastCompactedTokens: 0,
+          count: 0,
+          observedPrefixTokens,
+          debugGraceUsed: true
+        }
+        dirty = true
+      }
+    }
+    return {
+      dirty,
+      eligible: false,
+      staleCache: false,
+      thresholdInfo,
+      softThreshold: phaseDecision.softThreshold,
+      phaseDecision,
+      triggerThreshold: thresholdInfo.effectiveThreshold
+    }
+  }
+
+  if (!phaseDecision.shouldTrigger) {
+    return {
+      dirty,
+      eligible: false,
+      staleCache: false,
+      thresholdInfo,
+      softThreshold: phaseDecision.softThreshold,
+      phaseDecision,
+      triggerThreshold: thresholdInfo.effectiveThreshold
+    }
+  }
+
+  const isSoftBandTrigger =
+    phaseDecision.decision === 'phase-complete-soft-band' ||
+    phaseDecision.decision === 'error-loop-recovery'
+  const triggerThreshold = isSoftBandTrigger
+    ? phaseDecision.softThreshold
+    : thresholdInfo.effectiveThreshold
+
+  const eligible = shouldCompact(contextTokens, state.bySession[sessionId], settings, now, {
+    model,
+    baselineTokens: reading?.baselineTokens,
+    observedPrefixTokens,
+    contextWindow: reading?.contextWindow ?? null,
+    cacheExpired: cacheStale,
+    thresholdOverride: triggerThreshold
+  })
+
+  const staleCache =
+    (thresholdInfo.ttlLowered && contextTokens < thresholdInfo.normalEffectiveThreshold) ||
+    (cacheStale && settings.ttlAwareCompaction && phase === 'END_OF_SESSION_LIKELY')
+
+  return {
+    dirty,
+    eligible,
+    staleCache,
+    thresholdInfo,
+    softThreshold: phaseDecision.softThreshold,
+    phaseDecision,
+    triggerThreshold
+  }
 }
 
 async function readState(orca: OrcaWorkerApi): Promise<PersistedState> {
@@ -998,6 +1440,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   const inflight = new Set<string>()
   let stateQueue: Promise<unknown> = Promise.resolve()
 
+  const tracker = new ToolEventTracker()
+  const trackedTerminals = new Set<string>()
+  const trackedWorkspaces = new Set<string>()
+  const trackedAmnesiaKeys = new Set<string>()
+
   function readFreshState(): Promise<PersistedState> {
     return stateQueue.then(() => readState(orca))
   }
@@ -1024,13 +1471,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return cachedSettings
   }
 
-  // Prime cachedSettings immediately on startup so agent.launch.before never races with DEFAULTS.
+  // Prime cachedSettings immediately on startup so agent.launch.before and agent.tool.before
+  // never race with DEFAULTS.
   let settingsReady: Promise<AutoCompactSettings> = loadSettings().catch(() => cachedSettings)
 
   async function primeFocusContext(): Promise<void> {
-    if (!orca.host.has('workspace.readContext')) return
+    if (hasFocusState || !orca.host.has('workspace.readContext')) return
     try {
       const ctx = await orca.host.call('workspace.readContext')
+      if (hasFocusState) return
       hasFocusState = true
       focusedWorkspaceId = ctx?.workspaceId ?? null
       focusedTerminalIds = new Set((ctx?.terminals ?? []).map((t) => t.id))
@@ -1052,12 +1501,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       const ttlNote = settings.ttlAwareCompaction
         ? `, stale cache ${formatK(settings.ttlThresholdTokens)}`
         : ''
+      const thresholdLabel = settings.adaptivePrefixThreshold
+        ? 'Auto'
+        : formatK(settings.thresholdTokens)
+      const modeNote = settings.adaptivePrefixThreshold
+        ? `adaptive prefix + ${formatK(settings.workingHeadroomTokens)} headroom (fallback ${formatK(settings.thresholdTokens)})`
+        : `${settings.thresholdTokens.toLocaleString()} context tokens`
       await orca.host.call('statusBar.update', {
         id: 'auto-compact-status',
-        text: settings.enabled ? `Auto-Compact ${formatK(settings.thresholdTokens)}${suffix}` : 'Auto-Compact Off',
+        text: settings.enabled ? `Auto-Compact ${thresholdLabel}${suffix}` : 'Auto-Compact Off',
         tone: !settings.enabled ? 'warning' : pendingCount > 0 ? 'accent' : 'neutral',
         tooltip: settings.enabled
-          ? `Auto-compacting idle CLI sessions at ${settings.thresholdTokens.toLocaleString()} context tokens (${totalCompactions} run${trimNote}${ttlNote}${pendingNote})`
+          ? `Auto-compacting idle CLI sessions (${modeNote}; ${totalCompactions} run${trimNote}${ttlNote}${pendingNote})`
           : 'Auto Compact is paused — click to enable'
       })
     } catch {
@@ -1108,7 +1563,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         const reportedTtlSeconds =
           reading !== null || settings.ttlMinutesOverride > 0 ? cacheTtlSeconds : null
         const floorBefore = resolveObservedFloor(state.bySession[s.sessionId], reading?.baselineTokens)
-        const preThreshold = resolveEffectiveThreshold(settings, model, floorBefore, cacheStale)
+        const prefixBefore = resolveObservedPrefix(state.bySession[s.sessionId], reading)
+        const preThreshold = resolveEffectiveThreshold(settings, model, floorBefore, cacheStale, {
+          observedPrefixTokens: prefixBefore,
+          contextWindow: reading?.contextWindow ?? null
+        })
+        const preSoft = computeSoftThreshold(preThreshold.effectiveThreshold, preThreshold.floorSafeMin)
 
         if (
           observeSessionContext(state, {
@@ -1116,7 +1576,9 @@ export default function activate(orca: OrcaWorkerApi): void {
             contextTokens,
             effectiveThreshold: preThreshold.effectiveThreshold,
             baseThreshold: preThreshold.baseThreshold,
+            softThreshold: preSoft,
             baselineTokens: reading?.baselineTokens,
+            observedPrefixTokens: reading?.observedPrefixTokens ?? reading?.baselineTokens ?? null,
             messageCount: s.messageCount,
             now
           })
@@ -1126,18 +1588,53 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         const ledger = state.bySession[s.sessionId]
         const floorTokens = resolveObservedFloor(ledger, reading?.baselineTokens)
-        const { effectiveThreshold, cliffCapReason, floorGuarded, ttlLowered } = resolveEffectiveThreshold(
-          settings,
-          model,
-          floorTokens,
-          cacheStale
-        )
+        const observedPrefixTokens = resolveObservedPrefix(ledger, reading)
+        const {
+          effectiveThreshold,
+          floorSafeMin,
+          cliffCapReason,
+          floorGuarded,
+          ttlLowered,
+          adaptiveApplied
+        } = resolveEffectiveThreshold(settings, model, floorTokens, cacheStale, {
+          observedPrefixTokens,
+          contextWindow: reading?.contextWindow ?? null
+        })
+        const softThreshold = computeSoftThreshold(effectiveThreshold, floorSafeMin)
+        const prefixBloated = isStaticPrefixBloated(observedPrefixTokens, effectiveThreshold)
+        const toolEvents = getSessionToolEvents(tracker, terminalId, wsId)
+        const phase = classifySessionPhase(toolEvents, {
+          agentState: live?.state,
+          totalTurns: s.messageCount
+        })
+        const focusCapable = isFocusCapableAgent(s.agent)
         const overThreshold = contextTokens !== null && contextTokens >= effectiveThreshold
 
-        // Clear pending entry if context has dropped below effective threshold.
-        if (state.pending[s.sessionId] && !overThreshold) {
-          delete state.pending[s.sessionId]
-          dirty = true
+        // Clear pending entry if the session is no longer eligible for its queued trigger band.
+        const pendingEntry = state.pending[s.sessionId]
+        if (pendingEntry) {
+          const isSoftPending =
+            pendingEntry.triggerReason === 'phase-complete-soft-band' ||
+            pendingEntry.triggerReason === 'error-loop-recovery'
+          let stillEligibleBand: boolean
+          if (isSoftPending) {
+            const softPhaseOk =
+              toolEvents.length > 0
+                ? phase === 'PHASE_COMPLETE' || phase === 'STUCK_ERROR_LOOP'
+                : pendingEntry.phase === 'PHASE_COMPLETE' || pendingEntry.phase === 'STUCK_ERROR_LOOP'
+            stillEligibleBand =
+              overThreshold ||
+              (settings.phaseAwareTriggers &&
+                softPhaseOk &&
+                contextTokens !== null &&
+                contextTokens >= softThreshold)
+          } else {
+            stillEligibleBand = overThreshold
+          }
+          if (!stillEligibleBand) {
+            delete state.pending[s.sessionId]
+            dirty = true
+          }
         }
 
         const inFocusedWorkspace = hasFocusState
@@ -1168,7 +1665,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           pending: Boolean(state.pending[s.sessionId]),
           compactionCount: ledger?.count ?? 0,
           lastCompactedAt: ledger?.lastCompactedAt ?? null,
-          overThreshold
+          overThreshold,
+          observedPrefixTokens,
+          prefixBloated,
+          adaptiveApplied,
+          softThreshold,
+          phase,
+          focusCapable
         }
       })
 
@@ -1177,6 +1680,34 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       tracked.sort((a, b) => (b.contextTokens ?? -1) - (a.contextTokens ?? -1))
+
+      let amnesiaSum = 0
+      let amnesiaCount = 0
+      let wastedCompactionCount = 0
+      for (const rec of state.history) {
+        if (
+          typeof rec.preCompactReadShare === 'number' &&
+          Number.isFinite(rec.preCompactReadShare) &&
+          rec.preCompactReadShare > 0 &&
+          typeof rec.postCompactReadShare === 'number' &&
+          Number.isFinite(rec.postCompactReadShare) &&
+          typeof rec.turnsAfterCompact === 'number' &&
+          rec.turnsAfterCompact >= 3
+        ) {
+          amnesiaSum += rec.postCompactReadShare / rec.preCompactReadShare
+          amnesiaCount += 1
+        }
+        if (
+          !runningIds.has(rec.sessionId) &&
+          typeof rec.turnsAfterCompact === 'number' &&
+          Number.isFinite(rec.turnsAfterCompact) &&
+          rec.turnsAfterCompact < 10
+        ) {
+          wastedCompactionCount += 1
+        }
+      }
+      const amnesiaAvgRatio =
+        amnesiaCount > 0 ? Math.round((amnesiaSum / amnesiaCount) * 100) / 100 : null
 
       return {
         dirty,
@@ -1187,7 +1718,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           totalCompactions: state.totalCompactions,
           pendingCount: Object.keys(state.pending).length,
           totalTokensTrimmed: state.totalTokensTrimmed,
-          lastError: state.lastError
+          lastError: state.lastError,
+          claudeCompactSnippet: CLAUDE_MD_COMPACT_SNIPPET,
+          amnesiaAvgRatio,
+          wastedCompactionCount
         }
       }
     })
@@ -1230,8 +1764,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     title: string
     model?: string | null
     baselineTokens?: number | null
+    observedPrefixTokens?: number | null
+    contextWindow?: number | null
+    transcriptPath?: string | null
     cacheExpired?: boolean
     staleCache?: boolean
+    triggerReason?: PhaseTriggerDecisionKind | string
+    phase?: SessionPhase
+    extraFailedSummary?: string | null
+    thresholdOverride?: number | null
     tokens: number
     trigger: 'auto' | 'manual'
     settings: AutoCompactSettings
@@ -1240,18 +1781,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (inflight.has(lockKey)) return { sent: false, reason: 'Compaction already in flight.' }
     inflight.add(lockKey)
 
-    const command = resolveCompactCommand(args.agent, args.settings.compactCommand)
+    const baseCommand = resolveCompactCommand(args.agent, args.settings.compactCommand)
     const staleTag = args.staleCache ? ' (stale cache)' : ''
     try {
+      const freshState = await readFreshState()
+
       // Re-verify against fresh persisted state inside the per-session lock so overlapping
       // workspace.changed / agent.status.changed / sweep events can never double-send `/compact`.
       if (args.trigger === 'auto') {
-        const freshState = await readFreshState()
         if (
           !shouldCompact(args.tokens, freshState.bySession[args.sessionId], args.settings, Date.now(), {
             model: args.model,
             baselineTokens: args.baselineTokens,
-            cacheExpired: args.cacheExpired
+            observedPrefixTokens: args.observedPrefixTokens,
+            contextWindow: args.contextWindow,
+            cacheExpired: args.cacheExpired,
+            thresholdOverride: args.thresholdOverride
           })
         ) {
           return { sent: false, reason: 'Already compacted or below threshold.' }
@@ -1284,7 +1829,9 @@ export default function activate(orca: OrcaWorkerApi): void {
                 tokens: args.tokens,
                 queuedAt: Date.now(),
                 reason,
-                ...(args.staleCache ? { staleCache: true } : {})
+                ...(args.staleCache ? { staleCache: true } : {}),
+                ...(args.triggerReason ? { triggerReason: args.triggerReason } : {}),
+                ...(args.phase ? { phase: args.phase } : {})
               })
               return { sent: false, deferred: true, reason }
             }
@@ -1298,6 +1845,48 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         }
       }
+
+      // Build capability-gated focus command immediately prior to send (so flushed pending
+      // compactions always incorporate fresh anchors and live tool signals).
+      let command = baseCommand
+      let focusPromptUsed = false
+      let extractedAnchors: ExtractedAnchors | null = null
+      const wantFocus =
+        isFocusCapableAgent(args.agent) &&
+        args.settings.structuredFocusPrompt &&
+        args.settings.compactCommand.trim().toLowerCase() === 'auto'
+
+      if (wantFocus) {
+        const prevLedger = freshState.bySession[args.sessionId]
+        const existingCanonical: CanonicalSessionAnchors | null =
+          prevLedger &&
+          (Boolean(prevLedger.canonicalGoal && prevLedger.canonicalGoal.trim()) ||
+            (Array.isArray(prevLedger.canonicalConstraints) && prevLedger.canonicalConstraints.length > 0))
+            ? {
+                canonicalGoal: prevLedger.canonicalGoal ?? null,
+                canonicalConstraints: prevLedger.canonicalConstraints ?? []
+              }
+            : null
+        const liveEvents = getSessionToolEvents(tracker, args.terminalId, args.workspaceId ?? null)
+        extractedAnchors = extractTranscriptAnchors({
+          agent: args.agent,
+          transcriptPath: args.transcriptPath ?? null,
+          existingCanonical,
+          liveToolSignals: toAnchorToolSignals(liveEvents)
+        })
+        command = buildFocusCompactCommand({
+          agent: args.agent,
+          baseCommand,
+          compactCommandSetting: args.settings.compactCommand,
+          structuredFocusPrompt: args.settings.structuredFocusPrompt,
+          ompUseBackgroundHandoff: args.settings.ompUseBackgroundHandoff,
+          anchors: extractedAnchors,
+          extraFailedSummary: args.extraFailedSummary ?? null
+        })
+        focusPromptUsed = command.includes(' Preserve: ')
+      }
+
+      command = sanitizeSingleLineCommand(command) || baseCommand
 
       let res: { accepted: boolean }
       try {
@@ -1320,7 +1909,9 @@ export default function activate(orca: OrcaWorkerApi): void {
             tokens: args.tokens,
             queuedAt: Date.now(),
             reason,
-            ...(args.staleCache ? { staleCache: true } : {})
+            ...(args.staleCache ? { staleCache: true } : {}),
+            ...(args.triggerReason ? { triggerReason: args.triggerReason } : {}),
+            ...(args.phase ? { phase: args.phase } : {})
           })
           return { sent: false, deferred: true, reason }
         }
@@ -1342,7 +1933,9 @@ export default function activate(orca: OrcaWorkerApi): void {
             tokens: args.tokens,
             queuedAt: Date.now(),
             reason,
-            ...(args.staleCache ? { staleCache: true } : {})
+            ...(args.staleCache ? { staleCache: true } : {}),
+            ...(args.triggerReason ? { triggerReason: args.triggerReason } : {}),
+            ...(args.phase ? { phase: args.phase } : {})
           })
           return { sent: false, deferred: true, reason }
         }
@@ -1352,15 +1945,36 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       const now = Date.now()
+      const amnesiaWin = tracker.markCompaction(args.sessionId, {
+        terminalId: args.terminalId,
+        workspaceId: args.terminalId ? null : (args.workspaceId ?? null),
+        now
+      })
+      trackedAmnesiaKeys.add(args.sessionId)
+      const preCompactReadShare = amnesiaWin.preTotalCalls > 0 ? amnesiaWin.preReadShare : null
+
       await mutateState((state) => {
         const prev = state.bySession[args.sessionId]
+        const nextCanonicalGoal = prev?.canonicalGoal ?? extractedAnchors?.canonicalGoal ?? null
+        const nextCanonicalConstraints =
+          prev?.canonicalConstraints && prev.canonicalConstraints.length > 0
+            ? prev.canonicalConstraints
+            : extractedAnchors?.canonicalConstraints && extractedAnchors.canonicalConstraints.length > 0
+              ? extractedAnchors.canonicalConstraints
+              : undefined
+
         state.bySession[args.sessionId] = {
           lastCompactedAt: now,
           lastCompactedTokens: args.tokens,
           count: (prev?.count ?? 0) + 1,
           postCompactionMinTokens: null,
           hasDippedBelowThreshold: false,
-          observedFloorTokens: prev?.observedFloorTokens ?? null
+          observedFloorTokens: prev?.observedFloorTokens ?? null,
+          observedPrefixTokens: prev?.observedPrefixTokens ?? args.observedPrefixTokens ?? null,
+          ...(nextCanonicalGoal ? { canonicalGoal: nextCanonicalGoal } : {}),
+          ...(nextCanonicalConstraints ? { canonicalConstraints: nextCanonicalConstraints } : {}),
+          debugGraceUsed: false,
+          turnsSinceLastCompact: 0
         }
         delete state.pending[args.sessionId]
         if (Object.keys(state.pending).length === 0) {
@@ -1377,7 +1991,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           tokensAfter: null,
           command,
           trigger: args.trigger,
-          ...(args.staleCache ? { staleCache: true } : {})
+          ...(args.staleCache ? { staleCache: true } : {}),
+          focusPromptUsed,
+          triggerReason: args.triggerReason ?? (args.trigger === 'manual' ? 'manual' : 'hard-ceiling'),
+          phase: args.phase ?? 'NEUTRAL',
+          preCompactReadShare,
+          postCompactReadShare: null,
+          turnsAfterCompact: 0
         }
         state.history = [record, ...state.history].slice(0, MAX_HISTORY)
         state.totalCompactions += 1
@@ -1385,14 +2005,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
 
       const logStale = args.staleCache ? ', stale cache' : ''
+      const logReason = args.triggerReason ? `, ${args.triggerReason}` : ''
       orca.log(
-        `Sent ${command} to ${args.terminalId} (${args.agent}, ${args.tokens} context tokens, ${args.trigger}${logStale})`
+        `Sent ${command} to ${args.terminalId} (${args.agent}, ${args.tokens} context tokens, ${args.trigger}${logReason}${logStale})`
       )
       if (args.trigger === 'auto' && args.settings.notifyOnCompact) {
+        const notifCommand = focusPromptUsed ? `${baseCommand} (focused)` : command
         void orca.host
           .call('notifications.show', {
             title: 'Auto Compact',
-            body: `Sent ${command} to ${args.agent} at ${formatK(args.tokens)} context tokens${staleTag}.`
+            body: `Sent ${notifCommand} to ${args.agent} at ${formatK(args.tokens)} context tokens${staleTag}.`
           })
           .catch(() => {})
       }
@@ -1448,59 +2070,77 @@ export default function activate(orca: OrcaWorkerApi): void {
       const reading = await activeContextReader(s.agent, s.sessionId, s.hostId)
       const contextTokens = reading?.contextTokens ?? null
       const model = reading?.model ?? entry.model
+      const wsId = s.workspaceId ?? entry.workspaceId
       const now = Date.now()
       const { cacheStale } = computeCacheTtlState(s.agent, reading, settings, now)
+      const toolEvents = getSessionToolEvents(tracker, terminalId, wsId)
+      const phase: SessionPhase =
+        toolEvents.length > 0
+          ? classifySessionPhase(toolEvents, { agentState: live?.state, totalTurns: s.messageCount })
+          : entry.phase ?? 'NEUTRAL'
 
       const decision = await mutateState((st) => {
-        let dirty = false
-        const floorTokens = resolveObservedFloor(st.bySession[s.sessionId], reading?.baselineTokens)
-        const thresholdInfo = resolveEffectiveThreshold(settings, model, floorTokens, cacheStale)
-
-        if (
-          observeSessionContext(st, {
-            sessionId: s.sessionId,
-            contextTokens,
-            effectiveThreshold: thresholdInfo.effectiveThreshold,
-            baseThreshold: thresholdInfo.baseThreshold,
-            baselineTokens: reading?.baselineTokens,
-            messageCount: s.messageCount,
-            now
-          })
-        ) {
-          dirty = true
-        }
-
-        const eligible = shouldCompact(contextTokens, st.bySession[s.sessionId], settings, now, {
+        const evalRes = evaluateSessionInState(st, {
+          sessionId: s.sessionId,
+          contextTokens,
           model,
-          baselineTokens: reading?.baselineTokens,
-          cacheExpired: cacheStale
+          reading,
+          messageCount: s.messageCount,
+          settings,
+          phase,
+          cacheStale,
+          now
         })
-        if (!eligible && contextTokens !== null && contextTokens < thresholdInfo.effectiveThreshold) {
-          if (st.pending[entry.sessionId]) {
+        let dirty = evalRes.dirty
+        if (!evalRes.eligible && contextTokens !== null) {
+          const isSoftPending =
+            entry.triggerReason === 'phase-complete-soft-band' ||
+            entry.triggerReason === 'error-loop-recovery'
+          const belowCutoff = isSoftPending
+            ? contextTokens < evalRes.softThreshold
+            : contextTokens < evalRes.thresholdInfo.effectiveThreshold
+          const noLongerTriggered = !evalRes.phaseDecision?.shouldTrigger
+          if ((belowCutoff || noLongerTriggered) && st.pending[entry.sessionId]) {
             delete st.pending[entry.sessionId]
             dirty = true
           }
         }
-        const staleCache =
-          thresholdInfo.ttlLowered &&
-          contextTokens !== null &&
-          contextTokens < thresholdInfo.normalEffectiveThreshold
-        return { dirty, value: { eligible, staleCache, changed: dirty } }
+        return {
+          dirty,
+          value: {
+            eligible: evalRes.eligible,
+            staleCache: evalRes.staleCache,
+            changed: dirty,
+            triggerReason: evalRes.phaseDecision?.decision ?? entry.triggerReason,
+            triggerThreshold: evalRes.triggerThreshold,
+            observedPrefixTokens: resolveObservedPrefix(st.bySession[s.sessionId], reading)
+          }
+        }
       })
 
       if (decision.changed) anyChanged = true
       if (!decision.eligible) continue
 
+      const extraFailedSummary =
+        phase === 'STUCK_ERROR_LOOP' ? buildFailedApproachesSummary(toolEvents) : null
+
       const res = await triggerCompact({
         terminalId,
         sessionId: s.sessionId,
-        workspaceId: s.workspaceId ?? entry.workspaceId,
+        workspaceId: wsId,
         agent: s.agent,
         title: s.title || live?.title || entry.title,
         model,
         baselineTokens: reading?.baselineTokens,
+        observedPrefixTokens: decision.observedPrefixTokens,
+        contextWindow: reading?.contextWindow ?? null,
+        transcriptPath: reading?.transcriptPath ?? null,
         cacheExpired: cacheStale,
         staleCache: decision.staleCache,
+        triggerReason: decision.triggerReason,
+        phase,
+        extraFailedSummary,
+        thresholdOverride: decision.triggerThreshold,
         tokens: contextTokens ?? entry.tokens,
         trigger: 'auto',
         settings
@@ -1552,34 +2192,44 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { cacheStale } = computeCacheTtlState(s.agent, reading, settings, now)
       if (options.staleOnly && !cacheStale) continue
 
+      const toolEvents = getSessionToolEvents(tracker, a.terminalId, wsId)
+      const phase = classifySessionPhase(toolEvents, {
+        agentState: a.state,
+        totalTurns: s.messageCount
+      })
+
       const decision = await mutateState((st) => {
-        const floorTokens = resolveObservedFloor(st.bySession[s.sessionId], reading?.baselineTokens)
-        const thresholdInfo = resolveEffectiveThreshold(settings, model, floorTokens, cacheStale)
-        const dirty = observeSessionContext(st, {
+        const suppressUnfocusedDup = Boolean(
+          options.staleOnly && hasFocusState && !inFocused && st.pending[s.sessionId]
+        )
+        const evalRes = evaluateSessionInState(st, {
           sessionId: s.sessionId,
           contextTokens,
-          effectiveThreshold: thresholdInfo.effectiveThreshold,
-          baseThreshold: thresholdInfo.baseThreshold,
-          baselineTokens: reading?.baselineTokens,
-          messageCount: s.messageCount,
-          now
-        })
-        if (options.staleOnly && hasFocusState && !inFocused && st.pending[s.sessionId]) {
-          return { dirty, value: { eligible: false, staleCache: false } }
-        }
-        const ok = shouldCompact(contextTokens, st.bySession[s.sessionId], settings, now, {
           model,
-          baselineTokens: reading?.baselineTokens,
-          cacheExpired: cacheStale
+          reading,
+          messageCount: s.messageCount,
+          settings,
+          phase,
+          cacheStale,
+          now,
+          allowAutoTrigger: !suppressUnfocusedDup
         })
-        const staleCache =
-          thresholdInfo.ttlLowered &&
-          contextTokens !== null &&
-          contextTokens < thresholdInfo.normalEffectiveThreshold
-        return { dirty, value: { eligible: ok, staleCache } }
+        return {
+          dirty: evalRes.dirty,
+          value: {
+            eligible: evalRes.eligible,
+            staleCache: evalRes.staleCache,
+            triggerReason: evalRes.phaseDecision?.decision,
+            triggerThreshold: evalRes.triggerThreshold,
+            observedPrefixTokens: resolveObservedPrefix(st.bySession[s.sessionId], reading)
+          }
+        }
       })
 
       if (!decision.eligible) continue
+
+      const extraFailedSummary =
+        phase === 'STUCK_ERROR_LOOP' ? buildFailedApproachesSummary(toolEvents) : null
 
       const res = await triggerCompact({
         terminalId: a.terminalId,
@@ -1589,8 +2239,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         title: s.title || a.title || s.sessionId,
         model,
         baselineTokens: reading?.baselineTokens,
+        observedPrefixTokens: decision.observedPrefixTokens,
+        contextWindow: reading?.contextWindow ?? null,
+        transcriptPath: reading?.transcriptPath ?? null,
         cacheExpired: cacheStale,
         staleCache: decision.staleCache,
+        triggerReason: decision.triggerReason,
+        phase,
+        extraFailedSummary,
+        thresholdOverride: decision.triggerThreshold,
         tokens: contextTokens ?? 0,
         trigger: 'auto',
         settings
@@ -1664,45 +2321,64 @@ export default function activate(orca: OrcaWorkerApi): void {
     const reading = await activeContextReader(matched.agent, matched.sessionId, matched.hostId)
     const contextTokens = reading?.contextTokens ?? null
     const model = reading?.model ?? null
+    const wsId = matched.workspaceId ?? payload.workspaceListId ?? payload.workspaceId ?? null
     const now = Date.now()
     const { cacheStale } = computeCacheTtlState(matched.agent, reading, settings, now)
 
+    const toolEvents = getSessionToolEvents(tracker, payload.terminalId, wsId)
+    const phase = classifySessionPhase(toolEvents, {
+      agentState: payload.state,
+      mainAgentOutcome: payload.mainAgent?.outcome ?? null,
+      totalTurns: matched.messageCount
+    })
+
     const decision = await mutateState((st) => {
-      const floorTokens = resolveObservedFloor(st.bySession[matched.sessionId], reading?.baselineTokens)
-      const thresholdInfo = resolveEffectiveThreshold(settings, model, floorTokens, cacheStale)
-      const dirty = observeSessionContext(st, {
+      const trackedTurnDirty = advancePostCompactTracking(st, tracker, matched.sessionId)
+      const evalRes = evaluateSessionInState(st, {
         sessionId: matched.sessionId,
         contextTokens,
-        effectiveThreshold: thresholdInfo.effectiveThreshold,
-        baseThreshold: thresholdInfo.baseThreshold,
-        baselineTokens: reading?.baselineTokens,
+        model,
+        reading,
         messageCount: matched.messageCount,
+        settings,
+        phase,
+        cacheStale,
         now
       })
-      const ok = shouldCompact(contextTokens, st.bySession[matched.sessionId], settings, now, {
-        model,
-        baselineTokens: reading?.baselineTokens,
-        cacheExpired: cacheStale
-      })
-      const staleCache =
-        thresholdInfo.ttlLowered &&
-        contextTokens !== null &&
-        contextTokens < thresholdInfo.normalEffectiveThreshold
-      return { dirty, value: { eligible: ok, staleCache } }
+      return {
+        dirty: trackedTurnDirty || evalRes.dirty,
+        value: {
+          eligible: evalRes.eligible,
+          staleCache: evalRes.staleCache,
+          triggerReason: evalRes.phaseDecision?.decision,
+          triggerThreshold: evalRes.triggerThreshold,
+          observedPrefixTokens: resolveObservedPrefix(st.bySession[matched.sessionId], reading)
+        }
+      }
     })
 
     if (!decision.eligible) return
 
+    const extraFailedSummary =
+      phase === 'STUCK_ERROR_LOOP' ? buildFailedApproachesSummary(toolEvents) : null
+
     const res = await triggerCompact({
       terminalId: payload.terminalId,
       sessionId: matched.sessionId,
-      workspaceId: matched.workspaceId ?? payload.workspaceListId ?? payload.workspaceId ?? null,
+      workspaceId: wsId,
       agent: matched.agent,
       title: matched.title || payload.title || matched.sessionId,
       model,
       baselineTokens: reading?.baselineTokens,
+      observedPrefixTokens: decision.observedPrefixTokens,
+      contextWindow: reading?.contextWindow ?? null,
+      transcriptPath: reading?.transcriptPath ?? null,
       cacheExpired: cacheStale,
       staleCache: decision.staleCache,
+      triggerReason: decision.triggerReason,
+      phase,
+      extraFailedSummary,
+      thresholdOverride: decision.triggerThreshold,
       tokens: contextTokens ?? 0,
       trigger: 'auto',
       settings
@@ -1718,6 +2394,49 @@ export default function activate(orca: OrcaWorkerApi): void {
     focusedTerminalIds = new Set((payload.context?.terminals ?? []).map((t) => t.id))
     await flushPendingCompactions()
     await checkFocusedWorkspaceSessions()
+  })
+
+  // Observe-only tool telemetry feed for phase classification, stuck-loop detection,
+  // focus anchor signals, and 3-turn post-compaction amnesia verification.
+  orca.hooks.on('agent.tool.after', (event, next) => {
+    if (!disposed) {
+      try {
+        const recorded = tracker.record(event)
+        if (recorded.terminalId) trackedTerminals.add(recorded.terminalId)
+        if (recorded.workspaceId) trackedWorkspaces.add(recorded.workspaceId)
+      } catch {
+        // Observe-only hook must never throw or interfere with tool execution.
+      }
+    }
+    return next(event)
+  })
+
+  // Conservative opt-in Tier-2 ingestion guardrail: bounds unbounded local Claude Code Read
+  // calls on >250 KB files to 400 lines without touching normal files or non-Claude harnesses.
+  orca.hooks.on('agent.tool.before', async (event, next) => {
+    try {
+      await settingsReady
+    } catch {
+      // Keep cached settings if initial load failed.
+    }
+    if (!cachedSettings.enabled || !cachedSettings.claudeIngressGuardrails) {
+      return next(event)
+    }
+    try {
+      const rewrite = evaluateClaudeIngressGuardrail(event, cachedSettings.claudeIngressGuardrails)
+      if (rewrite) {
+        orca.log(
+          `Claude Read guardrail bounded ${rewrite.filePath} (${Math.round(rewrite.fileSizeBytes / 1024)} KB) to ${rewrite.appliedLimit} lines.`
+        )
+        return next({
+          ...event,
+          input: rewrite.rewriteInput as JsonValue
+        })
+      }
+    } catch {
+      // Guardrail must never throw or block tool calls on unexpected inputs.
+    }
+    return next(event)
   })
 
   // Configure native mid-run auto-compaction on Claude Code (env) and Codex (-c flag) launches.
@@ -1790,10 +2509,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     return broadcast()
   })
 
-  orca.panels.handle('autoCompact.setThreshold', async ({ thresholdTokens }) => {
+  orca.panels.handle('autoCompact.setThreshold', async ({ thresholdTokens, adaptivePrefixThreshold }) => {
     const clamped = asInt(thresholdTokens, DEFAULTS.thresholdTokens, 20_000, 2_000_000)
-    cachedSettings = { ...cachedSettings, thresholdTokens: clamped }
+    const nextAdaptive =
+      typeof adaptivePrefixThreshold === 'boolean'
+        ? adaptivePrefixThreshold
+        : cachedSettings.adaptivePrefixThreshold
+    cachedSettings = {
+      ...cachedSettings,
+      thresholdTokens: clamped,
+      adaptivePrefixThreshold: nextAdaptive
+    }
     await orca.settings.set('thresholdTokens', clamped)
+    if (typeof adaptivePrefixThreshold === 'boolean') {
+      await orca.settings.set('adaptivePrefixThreshold', adaptivePrefixThreshold)
+    }
     return broadcast()
   })
 
@@ -1809,6 +2539,50 @@ export default function activate(orca: OrcaWorkerApi): void {
     return broadcast()
   })
 
+  orca.panels.handle('autoCompact.setStructuredFocus', async ({ structuredFocusPrompt }) => {
+    cachedSettings = { ...cachedSettings, structuredFocusPrompt }
+    await orca.settings.set('structuredFocusPrompt', structuredFocusPrompt)
+    return broadcast()
+  })
+
+  orca.panels.handle('autoCompact.setPhaseAware', async ({ phaseAwareTriggers }) => {
+    cachedSettings = { ...cachedSettings, phaseAwareTriggers }
+    await orca.settings.set('phaseAwareTriggers', phaseAwareTriggers)
+    return broadcast()
+  })
+
+  orca.panels.handle(
+    'autoCompact.setAdaptivePrefix',
+    async ({ adaptivePrefixThreshold, workingHeadroomTokens }) => {
+      const nextHeadroom =
+        typeof workingHeadroomTokens === 'number'
+          ? asInt(workingHeadroomTokens, DEFAULTS.workingHeadroomTokens, 50_000, 500_000)
+          : cachedSettings.workingHeadroomTokens
+      cachedSettings = {
+        ...cachedSettings,
+        adaptivePrefixThreshold,
+        workingHeadroomTokens: nextHeadroom
+      }
+      await orca.settings.set('adaptivePrefixThreshold', adaptivePrefixThreshold)
+      if (typeof workingHeadroomTokens === 'number') {
+        await orca.settings.set('workingHeadroomTokens', nextHeadroom)
+      }
+      return broadcast()
+    }
+  )
+
+  orca.panels.handle('autoCompact.setOmpHandoff', async ({ ompUseBackgroundHandoff }) => {
+    cachedSettings = { ...cachedSettings, ompUseBackgroundHandoff }
+    await orca.settings.set('ompUseBackgroundHandoff', ompUseBackgroundHandoff)
+    return broadcast()
+  })
+
+  orca.panels.handle('autoCompact.setClaudeGuardrails', async ({ claudeIngressGuardrails }) => {
+    cachedSettings = { ...cachedSettings, claudeIngressGuardrails }
+    await orca.settings.set('claudeIngressGuardrails', claudeIngressGuardrails)
+    return broadcast()
+  })
+
   orca.panels.handle('autoCompact.checkNow', async () => checkIdleSessions())
 
   orca.panels.handle('autoCompact.compactSession', async ({ terminalId, sessionId }) => {
@@ -1818,14 +2592,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     const reading = matched
       ? await activeContextReader(matched.agent, matched.sessionId, matched.hostId)
       : null
+    const resolvedSessionId = matched?.sessionId ?? sessionId ?? terminalId
+    const wsId = matched?.workspaceId ?? null
+    const freshState = await readFreshState()
+    const observedPrefixTokens = resolveObservedPrefix(freshState.bySession[resolvedSessionId], reading)
+    const toolEvents = getSessionToolEvents(tracker, terminalId, wsId)
+    const phase = classifySessionPhase(toolEvents, { totalTurns: matched?.messageCount })
+    const extraFailedSummary =
+      phase === 'STUCK_ERROR_LOOP' ? buildFailedApproachesSummary(toolEvents) : null
+
     const res = await triggerCompact({
       terminalId,
-      sessionId: matched?.sessionId ?? sessionId ?? terminalId,
-      workspaceId: matched?.workspaceId ?? null,
+      sessionId: resolvedSessionId,
+      workspaceId: wsId,
       agent: matched?.agent ?? 'cli',
       title: matched?.title ?? terminalId,
       model: reading?.model ?? null,
       baselineTokens: reading?.baselineTokens,
+      observedPrefixTokens,
+      contextWindow: reading?.contextWindow ?? null,
+      transcriptPath: reading?.transcriptPath ?? null,
+      triggerReason: 'manual',
+      phase,
+      extraFailedSummary,
       tokens: reading?.contextTokens ?? 0,
       trigger: 'manual',
       settings
@@ -1857,6 +2646,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeDeactivators.add(() => {
     disposed = true
     clearInterval(sweepTimer)
+    for (const tid of trackedTerminals) tracker.clearTerminal(tid)
+    for (const wsId of trackedWorkspaces) tracker.clearWorkspace(wsId)
+    for (const key of trackedAmnesiaKeys) tracker.clearTerminal(key)
+    trackedTerminals.clear()
+    trackedWorkspaces.clear()
+    trackedAmnesiaKeys.clear()
   })
 
   void (async () => {

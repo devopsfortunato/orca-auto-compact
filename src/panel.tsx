@@ -1,10 +1,12 @@
-// Sidebar panel for Auto Compact (components UI, no build step).
+// Sidebar panel for Auto Compact (Orca components UI, browser-bundle safe).
 import {
   atom,
   Badge,
   Button,
   Callout,
   Card,
+  CodeView,
+  Collapsible,
   EmptyState,
   Heading,
   List,
@@ -13,16 +15,25 @@ import {
   read,
   RelativeTime,
   Row,
+  Separator,
   set,
   Spinner,
   Stack,
   Switch,
   Text,
-  type PanelContext
+  type PanelContext,
+  type Tone
 } from 'orca'
-import type { CompactionRecord, Snapshot, TrackedSession } from './protocol'
+import type { CompactionRecord, SessionPhase, Snapshot, TrackedSession } from './protocol'
 
 const PRESETS = [150000, 200000, 220000, 250000] as const
+
+const PHASE_BADGE: Record<Exclude<SessionPhase, 'NEUTRAL'>, { label: string; tone: Tone }> = {
+  PHASE_COMPLETE: { label: 'Clean boundary', tone: 'success' },
+  ACTIVE_DEBUG: { label: 'Debugging', tone: 'accent' },
+  STUCK_ERROR_LOOP: { label: 'Error loop', tone: 'danger' },
+  END_OF_SESSION_LIKELY: { label: 'Wrap-up', tone: 'neutral' }
+}
 
 const snapshotAtom = atom<Snapshot | null>(null)
 const busyAtom = atom(false)
@@ -44,17 +55,56 @@ function formatContext(s: TrackedSession): string {
   return s.contextWindow ? `${main} / ${formatTokens(s.contextWindow)}` : main
 }
 
+function formatPrefixBloatWarning(s: TrackedSession): string | null {
+  if (!s.prefixBloated || s.observedPrefixTokens === null) return null
+  const pct =
+    s.effectiveThreshold > 0 ? Math.round((s.observedPrefixTokens / s.effectiveThreshold) * 100) : 0
+  return `Static prefix ${formatTokens(s.observedPrefixTokens)} (${pct}% of cap) — disable unused MCP servers to cut Turn-1 cost`
+}
+
 function formatSessionDescription(s: TrackedSession): string {
   const parts: string[] = [s.model ? `${s.agent} (${s.model})` : s.agent]
   parts.push(s.state)
+  parts.push(s.focusCapable ? 'focus' : `bare ${s.compactCommand}`)
   if (s.inFocusedWorkspace === false) parts.push('background')
   if (s.cliffCapReason) parts.push(`cap ${formatTokens(s.effectiveThreshold)}`)
   else if (s.floorGuarded) parts.push(`floor ${formatTokens(s.effectiveThreshold)}`)
   else if (s.ttlLowered && s.contextTokens !== null) parts.push(`ttl ${formatTokens(s.effectiveThreshold)}`)
+  else if (s.adaptiveApplied) parts.push(`auto ${formatTokens(s.effectiveThreshold)}`)
   if (s.cacheTtlSeconds != null && s.cacheTtlSeconds !== 300) {
     parts.push(`${Math.round(s.cacheTtlSeconds / 60)}m cache`)
   }
   return parts.join(' · ')
+}
+
+function formatCommandHead(command: string): string {
+  const trimmed = (command || '/compact').trim()
+  if (!trimmed) return '/compact'
+  if (/^\/compact\s+handoff(?:\s|$)/i.test(trimmed)) return '/compact handoff'
+  const firstSpace = trimmed.search(/\s/)
+  return firstSpace > 0 ? trimmed.slice(0, firstSpace) : trimmed
+}
+
+function formatTriggerReason(reason: string | undefined): string | null {
+  if (!reason) return null
+  switch (reason) {
+    case 'phase-complete-soft-band':
+      return 'clean boundary'
+    case 'error-loop-recovery':
+      return 'error loop'
+    case 'stale-cache':
+      return 'stale cache'
+    case 'hard-cliff-ceiling':
+      return 'pricing cliff'
+    case 'hard-ceiling':
+      return 'hard cap'
+    case 'classic-threshold':
+      return 'threshold'
+    case 'manual':
+      return 'manual'
+    default:
+      return reason
+  }
 }
 
 function formatRecordDescription(rec: CompactionRecord): string {
@@ -63,10 +113,15 @@ function formatRecordDescription(rec: CompactionRecord): string {
       ? `${formatTokens(rec.tokens)} → ${formatTokens(rec.tokensAfter)} (−${formatTokens(rec.tokens - rec.tokensAfter)})`
       : formatTokens(rec.tokens)
   const tags: string[] = []
-  if (rec.trigger === 'manual') tags.push('manual')
-  if (rec.staleCache) tags.push('stale cache')
+  const pushTag = (tag: string | null): void => {
+    if (tag && !tags.includes(tag)) tags.push(tag)
+  }
+  if (rec.focusPromptUsed) pushTag('focus')
+  if (rec.trigger === 'manual') pushTag('manual')
+  if (rec.staleCache) pushTag('stale cache')
+  pushTag(formatTriggerReason(rec.triggerReason))
   const suffix = tags.length > 0 ? ` (${tags.join(', ')})` : ''
-  return `${rec.agent} · ${tokStr} · ${rec.command || '/compact'}${suffix}`
+  return `${rec.agent} · ${tokStr} · ${formatCommandHead(rec.command)}${suffix}`
 }
 
 async function refresh(): Promise<void> {
@@ -122,14 +177,113 @@ async function toggleTtlAware(ttlAwareCompaction: boolean): Promise<void> {
   }
 }
 
+async function toggleStructuredFocus(structuredFocusPrompt: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setStructuredFocus', { structuredFocusPrompt })
+    set(snapshotAtom, snap)
+    set(
+      statusNoteAtom,
+      structuredFocusPrompt
+        ? 'Structured anchor focus prompts enabled on Claude, OMP, Pi, and Hermes.'
+        : 'Structured focus prompts disabled (bare /compact or /compress).'
+    )
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function togglePhaseAware(phaseAwareTriggers: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setPhaseAware', { phaseAwareTriggers })
+    set(snapshotAtom, snap)
+    set(
+      statusNoteAtom,
+      phaseAwareTriggers
+        ? 'Phase-aware compaction timing enabled (soft boundary, debug grace, end-of-session deferral).'
+        : 'Phase-aware timing disabled (classic threshold trigger).'
+    )
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function toggleOmpHandoff(ompUseBackgroundHandoff: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setOmpHandoff', { ompUseBackgroundHandoff })
+    set(snapshotAtom, snap)
+    set(
+      statusNoteAtom,
+      ompUseBackgroundHandoff
+        ? 'OMP background /compact handoff enabled.'
+        : 'OMP standard /compact mode restored.'
+    )
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function toggleClaudeGuardrails(claudeIngressGuardrails: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setClaudeGuardrails', { claudeIngressGuardrails })
+    set(snapshotAtom, snap)
+    set(
+      statusNoteAtom,
+      claudeIngressGuardrails
+        ? 'Local Claude Code >250KB Read guardrail enabled (400-line cap on unbounded reads).'
+        : 'Local Claude Code Read guardrail disabled.'
+    )
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function enableAdaptivePrefix(): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const snap = await plugin.request('autoCompact.setAdaptivePrefix', {
+      adaptivePrefixThreshold: true
+    })
+    set(snapshotAtom, snap)
+    set(
+      statusNoteAtom,
+      `Adaptive prefix threshold enabled (prefix + ${formatTokens(snap.settings.workingHeadroomTokens)} headroom).`
+    )
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
 async function setThreshold(thresholdTokens: number): Promise<void> {
   set(busyAtom, true)
   try {
-    const snap = await plugin.request('autoCompact.setThreshold', { thresholdTokens })
+    const snap = await plugin.request('autoCompact.setThreshold', {
+      thresholdTokens,
+      adaptivePrefixThreshold: false
+    })
     set(snapshotAtom, snap)
-    set(statusNoteAtom, `Threshold set to ${formatTokens(thresholdTokens)} context tokens.`)
+    set(statusNoteAtom, `Fixed threshold set to ${formatTokens(thresholdTokens)} context tokens.`)
   } finally {
     set(busyAtom, false)
+  }
+}
+
+async function copyClaudeSnippet(snippet: string): Promise<void> {
+  try {
+    const nav = (
+      globalThis as { navigator?: { clipboard?: { writeText?: (text: string) => Promise<void> } } }
+    ).navigator
+    if (nav?.clipboard?.writeText) {
+      await nav.clipboard.writeText(snippet)
+      set(statusNoteAtom, 'Copied CLAUDE.md Compact Instructions snippet.')
+      return
+    }
+    set(statusNoteAtom, 'Clipboard unavailable here — select and copy the snippet below.')
+  } catch {
+    set(statusNoteAtom, 'Could not write to clipboard — select and copy the snippet below.')
   }
 }
 
@@ -222,20 +376,39 @@ export default function Panel() {
     )
   }
 
-  const { settings, sessions, history, totalCompactions, pendingCount, totalTokensTrimmed, lastError } = snap
+  const {
+    settings,
+    sessions,
+    history,
+    totalCompactions,
+    pendingCount,
+    totalTokensTrimmed,
+    lastError,
+    claudeCompactSnippet,
+    amnesiaAvgRatio,
+    wastedCompactionCount
+  } = snap
+
+  const activeThresholdLabel = settings.adaptivePrefixThreshold
+    ? 'Auto'
+    : formatTokens(settings.thresholdTokens)
+
+  const bloatedSessions = sessions.filter(
+    (s) => s.prefixBloated && s.observedPrefixTokens !== null
+  )
 
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
         <Heading level={2}>Auto Compact</Heading>
         <Badge tone={settings.enabled ? 'success' : 'warning'}>
-          {settings.enabled ? `Active · ${formatTokens(settings.thresholdTokens)}` : 'Paused'}
+          {settings.enabled ? `Active · ${activeThresholdLabel}` : 'Paused'}
         </Badge>
       </Row>
 
       <Card
         title="Rule"
-        description="Compacts idle CLI terminal sessions once their latest turn crosses the effective context limit."
+        description="Compacts idle CLI terminal sessions once live context crosses the effective limit."
       >
         <Stack gap="sm">
           <Switch
@@ -244,31 +417,32 @@ export default function Panel() {
             disabled={busy}
             onChange={(checked) => void toggleEnabled(checked)}
           />
-          <Switch
-            label="Respect model pricing cliffs"
-            checked={settings.respectModelCliffs}
-            disabled={busy}
-            onChange={(checked) => void toggleModelCliffs(checked)}
-          />
-          <Switch
-            label="TTL-aware"
-            checked={settings.ttlAwareCompaction}
-            disabled={busy}
-            onChange={(checked) => void toggleTtlAware(checked)}
-          />
           <Row gap="xs" wrap>
-            {PRESETS.map((tokens) => (
-              <Button
-                key={tokens}
-                size="xs"
-                variant={settings.thresholdTokens === tokens ? 'solid' : 'outline'}
-                tone={settings.thresholdTokens === tokens ? 'accent' : 'neutral'}
-                disabled={busy}
-                onPress={() => void setThreshold(tokens)}
-              >
-                {formatTokens(tokens)}
-              </Button>
-            ))}
+            <Button
+              size="xs"
+              variant={settings.adaptivePrefixThreshold ? 'solid' : 'outline'}
+              tone={settings.adaptivePrefixThreshold ? 'accent' : 'neutral'}
+              disabled={busy}
+              tooltip={`Adaptive prefix + ${formatTokens(settings.workingHeadroomTokens)} headroom (clamped 150k–240k)`}
+              onPress={() => void enableAdaptivePrefix()}
+            >
+              Auto
+            </Button>
+            {PRESETS.map((tokens) => {
+              const active = !settings.adaptivePrefixThreshold && settings.thresholdTokens === tokens
+              return (
+                <Button
+                  key={tokens}
+                  size="xs"
+                  variant={active ? 'solid' : 'outline'}
+                  tone={active ? 'accent' : 'neutral'}
+                  disabled={busy}
+                  onPress={() => void setThreshold(tokens)}
+                >
+                  {formatTokens(tokens)}
+                </Button>
+              )
+            })}
             <Button
               size="xs"
               variant="outline"
@@ -279,20 +453,56 @@ export default function Panel() {
               Check now
             </Button>
           </Row>
+          <Switch
+            label="Smart focus"
+            checked={settings.structuredFocusPrompt}
+            disabled={busy}
+            onChange={(checked) => void toggleStructuredFocus(checked)}
+          />
+          <Switch
+            label="Phase triggers"
+            checked={settings.phaseAwareTriggers}
+            disabled={busy}
+            onChange={(checked) => void togglePhaseAware(checked)}
+          />
+          <Switch
+            label="Model cliffs"
+            checked={settings.respectModelCliffs}
+            disabled={busy}
+            onChange={(checked) => void toggleModelCliffs(checked)}
+          />
+          <Switch
+            label={`TTL stale ${formatTokens(settings.ttlThresholdTokens)}`}
+            checked={settings.ttlAwareCompaction}
+            disabled={busy}
+            onChange={(checked) => void toggleTtlAware(checked)}
+          />
           <Row gap="xs" wrap>
             <Badge tone="neutral">{`${totalCompactions} compacted`}</Badge>
             {pendingCount > 0 ? <Badge tone="warning">{`${pendingCount} pending focus`}</Badge> : null}
             {totalTokensTrimmed > 0 ? (
               <Badge tone="success">{`${formatTokens(totalTokensTrimmed)} trimmed`}</Badge>
             ) : null}
-            {settings.respectModelCliffs ? <Badge tone="accent">Cliff caps on</Badge> : null}
-            {settings.ttlAwareCompaction ? (
-              <Badge tone="accent">{`TTL ${formatTokens(settings.ttlThresholdTokens)}`}</Badge>
+            {amnesiaAvgRatio !== null ? (
+              <Badge
+                tone={
+                  amnesiaAvgRatio <= 1.3 ? 'success' : amnesiaAvgRatio >= 1.8 ? 'warning' : 'neutral'
+                }
+              >
+                {`Post-compact read ratio ${amnesiaAvgRatio.toFixed(1)}x`}
+              </Badge>
+            ) : null}
+            {wastedCompactionCount > 0 ? (
+              <Badge tone="warning">{`${wastedCompactionCount} wasted (<10 turns)`}</Badge>
             ) : null}
           </Row>
           <Text muted size="xs">
-            Watched: {settings.agents || 'all CLI harnesses'} · Command: {settings.compactCommand} · Cooldown{' '}
-            {settings.cooldownSeconds}s · Delta {formatTokens(settings.deltaTokens)} · TTL:{' '}
+            Mode:{' '}
+            {settings.adaptivePrefixThreshold
+              ? `Auto (+${formatTokens(settings.workingHeadroomTokens)} headroom, fallback ${formatTokens(settings.thresholdTokens)})`
+              : `Fixed ${formatTokens(settings.thresholdTokens)}`}{' '}
+            · Watched: {settings.agents || 'all CLI harnesses'} · Command: {settings.compactCommand} ·
+            Cooldown {settings.cooldownSeconds}s · Delta {formatTokens(settings.deltaTokens)} · TTL:{' '}
             {settings.ttlAwareCompaction
               ? `${formatTokens(settings.ttlThresholdTokens)} (${
                   settings.ttlMinutesOverride > 0 ? `${settings.ttlMinutesOverride}m` : 'auto'
@@ -308,6 +518,54 @@ export default function Panel() {
           </Text>
         </Stack>
       </Card>
+
+      <Collapsible
+        title="Advanced & CLAUDE.md"
+        description="Optional harness modes and standing mid-run instructions"
+        defaultOpen={false}
+      >
+        <Stack gap="sm">
+          <Switch
+            label="OMP bg handoff"
+            checked={settings.ompUseBackgroundHandoff}
+            disabled={busy}
+            onChange={(checked) => void toggleOmpHandoff(checked)}
+          />
+          <Switch
+            label="Claude >250KB Read guard"
+            checked={settings.claudeIngressGuardrails}
+            disabled={busy}
+            onChange={(checked) => void toggleClaudeGuardrails(checked)}
+          />
+          <Separator />
+          <Row justify="between" align="center">
+            <Text size="xs" weight="medium">
+              CLAUDE.md Compact Instructions
+            </Text>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="copy"
+              disabled={busy}
+              tooltip="Copy read-only snippet to paste into CLAUDE.md"
+              onPress={() => void copyClaudeSnippet(claudeCompactSnippet)}
+            >
+              Copy
+            </Button>
+          </Row>
+          <Text muted size="xs">
+            Paste into CLAUDE.md so native mid-run auto-compactions preserve rules, edited files, and
+            active errors (Auto Compact never modifies repository files).
+          </Text>
+          <CodeView
+            code={claudeCompactSnippet}
+            language="markdown"
+            label="CLAUDE.md Compact Instructions"
+            wrap
+            maxHeight="sm"
+          />
+        </Stack>
+      </Collapsible>
 
       {lastError ? (
         <Callout tone="warning" title="Compaction status" icon="warning">
@@ -329,49 +587,69 @@ export default function Panel() {
             icon="terminal"
           />
         ) : (
-          <List label="Running CLI sessions">
-            {sessions.map((s) => {
-              const idle = s.state === 'waiting' || s.state === 'done'
-              const canCompact = Boolean(s.terminalId) && idle && !busy
-              const tokLabel = formatContext(s)
+          <Stack gap="sm">
+            <List label="Running CLI sessions">
+              {sessions.map((s) => {
+                const idle = s.state === 'waiting' || s.state === 'done'
+                const canCompact = Boolean(s.terminalId) && idle && !busy
+                const tokLabel = formatContext(s)
+                const phaseBadge = s.phase !== 'NEUTRAL' ? PHASE_BADGE[s.phase] : null
+                return (
+                  <ListItem
+                    key={s.sessionId}
+                    title={s.title}
+                    description={formatSessionDescription(s)}
+                    icon="terminal"
+                  >
+                    <Row gap="xs" align="center" wrap>
+                      {phaseBadge ? <Badge tone={phaseBadge.tone}>{phaseBadge.label}</Badge> : null}
+                      {s.pending ? <Badge tone="warning">Pending</Badge> : null}
+                      {s.cacheStale ? <Badge tone="neutral">Stale cache</Badge> : null}
+                      {s.cliffCapReason ? (
+                        <Badge tone="accent">{`Cap ${formatTokens(s.effectiveThreshold)}`}</Badge>
+                      ) : s.floorGuarded ? (
+                        <Badge tone="neutral">{`Floor ${formatTokens(s.effectiveThreshold)}`}</Badge>
+                      ) : s.ttlLowered && s.overThreshold ? (
+                        <Badge tone="accent">{`TTL ${formatTokens(s.effectiveThreshold)}`}</Badge>
+                      ) : s.adaptiveApplied ? (
+                        <Badge tone="accent">{`Auto ${formatTokens(s.effectiveThreshold)}`}</Badge>
+                      ) : null}
+                      <Badge tone={s.overThreshold ? 'warning' : 'neutral'}>{tokLabel}</Badge>
+                      {s.terminalId ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={!canCompact}
+                          tooltip={
+                            s.inFocusedWorkspace === false
+                              ? 'Focus this session workspace to send the compact command'
+                              : `Send ${s.compactCommand} to this terminal`
+                          }
+                          onPress={() => void compactOne(s)}
+                        >
+                          Compact
+                        </Button>
+                      ) : null}
+                    </Row>
+                  </ListItem>
+                )
+              })}
+            </List>
+            {bloatedSessions.map((s) => {
+              const warning = formatPrefixBloatWarning(s)
+              if (!warning) return null
               return (
-                <ListItem
-                  key={s.sessionId}
-                  title={s.title}
-                  description={formatSessionDescription(s)}
-                  icon="terminal"
+                <Callout
+                  key={`prefix-bloat-${s.sessionId}`}
+                  tone="warning"
+                  title={sessions.length > 1 ? s.title : undefined}
+                  icon="warning"
                 >
-                  <Row gap="xs" align="center">
-                    {s.pending ? <Badge tone="warning">Pending</Badge> : null}
-                    {s.cacheStale ? <Badge tone="neutral">Stale cache</Badge> : null}
-                    {s.cliffCapReason ? (
-                      <Badge tone="accent">{`Cap ${formatTokens(s.effectiveThreshold)}`}</Badge>
-                    ) : s.floorGuarded ? (
-                      <Badge tone="neutral">{`Floor ${formatTokens(s.effectiveThreshold)}`}</Badge>
-                    ) : s.ttlLowered && s.overThreshold ? (
-                      <Badge tone="accent">{`TTL ${formatTokens(s.effectiveThreshold)}`}</Badge>
-                    ) : null}
-                    <Badge tone={s.overThreshold ? 'warning' : 'neutral'}>{tokLabel}</Badge>
-                    {s.terminalId ? (
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={!canCompact}
-                        tooltip={
-                          s.inFocusedWorkspace === false
-                            ? 'Focus this session workspace to send the compact command'
-                            : `Send ${s.compactCommand} to this terminal`
-                        }
-                        onPress={() => void compactOne(s)}
-                      >
-                        Compact
-                      </Button>
-                    ) : null}
-                  </Row>
-                </ListItem>
+                  <Text size="xs">{warning}</Text>
+                </Callout>
               )
             })}
-          </List>
+          </Stack>
         )}
       </Card>
 
@@ -379,7 +657,11 @@ export default function Panel() {
         {history.length === 0 ? (
           <EmptyState
             title="No compactions yet"
-            description={`Sessions that reach ${formatTokens(settings.thresholdTokens)} context tokens while idle will be logged here.`}
+            description={
+              settings.adaptivePrefixThreshold
+                ? 'Sessions that cross their adaptive limit while idle will be logged here.'
+                : `Sessions that reach ${formatTokens(settings.thresholdTokens)} context tokens while idle will be logged here.`
+            }
             icon="gauge"
           />
         ) : (
@@ -408,8 +690,9 @@ export default function Panel() {
       </Card>
 
       <Text muted size="xs">
-        Sends /compact (or /compress for Hermes, Gemini, Qwen) to idle terminals, lowers threshold on expired prompt
-        caches, queues unfocused workspaces until focused, and sets Claude env + Codex -c token limit on launch.
+        Sends capability-gated focus /compact (or /compress) to idle terminals, times clean task
+        boundaries and stale caches, sizes thresholds from observed prefix headroom, queues unfocused
+        workspaces, and configures Claude env + Codex -c limits on launch.
       </Text>
     </Stack>
   )

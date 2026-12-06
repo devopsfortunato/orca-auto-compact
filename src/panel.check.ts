@@ -36,7 +36,13 @@ export default defineCheck({
       respectModelCliffs: true,
       ttlAwareCompaction: true,
       ttlThresholdTokens: 150000,
-      ttlMinutesOverride: 0
+      ttlMinutesOverride: 0,
+      structuredFocusPrompt: true,
+      phaseAwareTriggers: true,
+      adaptivePrefixThreshold: true,
+      workingHeadroomTokens: 135000,
+      ompUseBackgroundHandoff: false,
+      claudeIngressGuardrails: false
     },
     storage: {
       autoCompactState: {
@@ -47,7 +53,12 @@ export default defineCheck({
             count: 1,
             postCompactionMinTokens: 92000,
             hasDippedBelowThreshold: true,
-            observedFloorTokens: 92000
+            observedFloorTokens: 92000,
+            observedPrefixTokens: 67000,
+            canonicalGoal: 'Refactor streaming parser without breaking wire format',
+            canonicalConstraints: ['Do not edit public protocol types'],
+            debugGraceUsed: false,
+            turnsSinceLastCompact: 4
           },
           'sess-3': {
             lastCompactedAt: 1796502000000,
@@ -55,7 +66,10 @@ export default defineCheck({
             count: 1,
             postCompactionMinTokens: 84000,
             hasDippedBelowThreshold: true,
-            observedFloorTokens: 84000
+            observedFloorTokens: 84000,
+            observedPrefixTokens: 22000,
+            debugGraceUsed: false,
+            turnsSinceLastCompact: 6
           }
         },
         history: [
@@ -68,8 +82,14 @@ export default defineCheck({
             model: 'claude-opus-5-5',
             tokens: 210000,
             tokensAfter: 92000,
-            command: '/compact',
-            trigger: 'auto'
+            command: '/compact Preserve: (1) Rules [verbatim]: Do not edit public protocol types',
+            trigger: 'auto',
+            focusPromptUsed: true,
+            triggerReason: 'phase-complete-soft-band',
+            phase: 'PHASE_COMPLETE',
+            preCompactReadShare: 0.1,
+            postCompactReadShare: 0.12,
+            turnsAfterCompact: 4
           },
           {
             at: 1796502000000,
@@ -80,13 +100,37 @@ export default defineCheck({
             model: 'claude-sonnet-5-5',
             tokens: 168000,
             tokensAfter: 84000,
-            command: '/compress',
+            command: '/compress Preserve: (1) Active goal: Draft API migration plan',
             trigger: 'auto',
-            staleCache: true
+            staleCache: true,
+            focusPromptUsed: true,
+            triggerReason: 'stale-cache',
+            phase: 'NEUTRAL',
+            preCompactReadShare: 0.2,
+            postCompactReadShare: 0.24,
+            turnsAfterCompact: 5
+          },
+          {
+            at: 1796500000000,
+            sessionId: 'sess-exited',
+            terminalId: 'term-9',
+            agent: 'codex',
+            title: 'Quick schema check',
+            model: 'gpt-6.2-sol',
+            tokens: 204000,
+            tokensAfter: 98000,
+            command: '/compact',
+            trigger: 'auto',
+            focusPromptUsed: false,
+            triggerReason: 'hard-ceiling',
+            phase: 'NEUTRAL',
+            preCompactReadShare: null,
+            postCompactReadShare: null,
+            turnsAfterCompact: 4
           }
         ],
-        totalCompactions: 2,
-        totalTokensTrimmed: 239000,
+        totalCompactions: 3,
+        totalTokensTrimmed: 308000,
         pending: {},
         lastError: null
       }
@@ -168,7 +212,11 @@ export default defineCheck({
     }
   },
   paused: {
-    settings: { enabled: false, thresholdTokens: 200000 },
+    settings: {
+      enabled: false,
+      thresholdTokens: 200000,
+      adaptivePrefixThreshold: false
+    },
     results: {
       ...BASE_RESULTS,
       'agent.listSessions': { sessions: [], truncated: false },
